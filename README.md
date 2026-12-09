@@ -6,7 +6,7 @@ Przywrócony wygląd wersji 2.3: duże logo, ocena kondycji tunera, kolorowe lic
 
 ## Instalacja
 
-Pobierz `releases/enigma2-plugin-extensions-e2doctor_2.4.1_all.ipk`, skopiuj do `/tmp`, a następnie:
+Pobierz [IPK 2.4.1 z GitHub Releases](https://github.com/OliOli2013/E2-Doctor-Plugin/releases/download/2.4.1/enigma2-plugin-extensions-e2doctor_2.4.1_all.ipk), skopiuj do `/tmp`, a następnie:
 
 ```sh
 opkg install /tmp/enigma2-plugin-extensions-e2doctor_2.4.1_all.ipk
@@ -14,15 +14,18 @@ opkg install /tmp/enigma2-plugin-extensions-e2doctor_2.4.1_all.ipk
 
 Po poprawnej instalacji wykonaj restart GUI z menu tunera. Ustawienia i historia są w `/etc/enigma2/e2doctor`; paczka ich nie zastępuje. Jeżeli OPKG zgłosi brak zależności, sprawdź feedy właściwe dla swojego obrazu. Nie używaj `--force-depends`.
 
-Istniejący aktualizator 2.3 może pobrać wydanie po publikacji nowego `update.json` oraz IPK pod podanym w nim adresem. Dla tej pierwszej aktualizacji można też użyć instalacji ręcznej.
+Wydanie 2.4.1 jest już opublikowane. Jeśli aktualizator w tunerze go nie wykrywa, użyj powyższej instalacji ręcznej.
 
-## Publikacja plików na GitHubie
+<details>
+<summary>Dla autora: publikacja kolejnego wydania</summary>
 
 1. Wgraj zawartość paczki do katalogu głównego repozytorium, zachowując `src/`, `packaging/`, `scripts/`, `tests/`, `docs/` i `releases/`.
 2. Nie twórz dodatkowego katalogu nadrzędnego w repozytorium. Wgraj cały katalog źródeł — `plugin.py` korzysta z nowych modułów.
 3. Zatwierdź IPK i `update.json` w jednym commicie. Jeżeli publikujesz oddzielnie, najpierw IPK, a manifest na końcu.
 4. Nie zmieniaj nazwy IPK bez zmiany `download_url` i nie podmieniaj bajtów IPK bez przeliczenia `sha256`.
 5. Starsze pliki w `releases/` mogą pozostać. Nowy manifest wskazuje tylko wersję 2.4.1.
+
+</details>
 
 ## Pilot
 
