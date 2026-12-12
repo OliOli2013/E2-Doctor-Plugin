@@ -18,12 +18,24 @@
     "consequences": "The channel-list menu may contain empty entries, errors or an incomplete list.",
     "restart": "A GUI restart is not required if the channel-list reload completes successfully.",
     "steps": [
-      "Create a backup of the bouquet index files.",
-      "Remove only lines that refer to files that do not exist.",
-      "Do not delete existing userbouquet files.",
-      "Reload the channel list after the repair."
+      "Wait for any channel import to finish.",
+      "Press yellow to preview case corrections and missing references. Ambiguous names will be skipped.",
+      "Check the proposed removals. Repair backs up modified indexes and reloads bouquets.",
+      "Use Tools to undo the change before making further changes to the indexes."
     ],
     "title": "The index contains references to missing bouquets"
+  },
+  "cache_invalid": {
+    "action": "rebuild_cache",
+    "action_label": "Rebuild cache",
+    "cause": "The cached file has a bad Python signature or is too short to hold compiled code.",
+    "consequences": "A plug-in may fail to start or trigger repeated compilation.",
+    "steps": [
+      "Check the files with the yellow key.",
+      "Confirm rebuilding with the green key. E2 Doctor will use local PY sources.",
+      "If compilation fails, check whether the source is compatible with your Python version."
+    ],
+    "title": "Invalid PYC header"
   },
   "crash_generic": {
     "cause": "The log contains a crash traceback, but E2 Doctor could not identify a single clear problem category.",
@@ -287,14 +299,12 @@
   },
   "opkg_lock": {
     "action": "remove_opkg_lock",
-    "action_label": "Remove inactive lock",
-    "cause": "An OPKG lock file remained after an interrupted installation or update.",
+    "action_label": "Check OPKG lock",
+    "cause": "A lock file may remain after OPKG exits.",
     "consequences": "Package operations may report that the package manager is busy.",
     "steps": [
-      "Make sure no installation or update is currently running.",
-      "Remove only an inactive lock file.",
-      "Run the OPKG operation again.",
-      "If the lock returns, inspect the installation log and free flash space."
+      "Wait for the installation to finish.",
+      "Use Tools to check whether the lock is active. The file alone does not indicate a problem."
     ],
     "title": "An inactive OPKG lock remains"
   },

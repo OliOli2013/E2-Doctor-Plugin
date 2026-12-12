@@ -4,7 +4,7 @@ from __future__ import absolute_import
 import datetime
 import tempfile
 import stat
-from . import runtime
+from . import runtime, telemetry, repairs
 import glob
 import json
 import os
@@ -35,10 +35,10 @@ except Exception:
 try:
     from . import PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_EMAIL, PLUGIN_BUILD
 except Exception:
-    PLUGIN_VERSION = "2.4.1"
+    PLUGIN_VERSION = "3.0.0"
     PLUGIN_AUTHOR = "Paweł Pawełek"
     PLUGIN_EMAIL = "aio-iptv@wp.pl"
-    PLUGIN_BUILD = "20260910-2"
+    PLUGIN_BUILD = "20261212-1"
 
 PLUGIN_PATH = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = "/etc/enigma2/settings"
@@ -209,7 +209,10 @@ def check_flash(results):
         stats = os.statvfs("/")
         total = stats.f_blocks * stats.f_frsize
         free = stats.f_bavail * stats.f_frsize
-        percent = (free * 100.0 / total) if total else 0
+        if not total or not 0 <= free <= total:
+            add_result(results, STATUS_INFO, "Pamięć flash", L("Brak danych o pojemności", "Capacity unavailable"))
+            return
+        percent = free * 100.0 / total
         inode_free = (stats.f_favail * 100.0 / stats.f_files) if stats.f_files else 100
         details = "Pojemność: %s\nWolne miejsce: %s (%.1f%%)\nWolne i-węzły: %.1f%%" % (
             format_bytes(total), format_bytes(free), percent, inode_free
@@ -221,6 +224,7 @@ def check_flash(results):
             add_result(results, STATUS_WARN, "Pamięć flash", "Mało wolnego miejsca: %s" % format_bytes(free), details, "flash_low", context)
         else:
             add_result(results, STATUS_OK, "Pamięć flash", "Wolne: %s (%.1f%%)" % (format_bytes(free), percent), details)
+        results[-1]["metrics"] = {"flash": round(100.0 - percent, 2)}
     except Exception as error:
         add_result(results, STATUS_ERROR, "Pamięć flash", "Nie można odczytać informacji o systemie plików", str(error), "flash_read_error", {"error": str(error)})
 
@@ -243,7 +247,7 @@ def check_memory(results):
         format_bytes(total), format_bytes(available), percent, format_bytes(swap_free), format_bytes(swap_total)
     )
     context = {"available": format_bytes(available), "percent": "%.1f" % percent, "swap_free": format_bytes(swap_free)}
-    if not total:
+    if not total or not 0 <= available <= total or not ("MemAvailable" in data or "MemFree" in data):
         add_result(results, STATUS_INFO, "Pamięć RAM", L("Brak danych RAM", "RAM data unavailable"))
         return
     if total and available < 8 * 1024 * 1024 and swap_free < 16 * 1024 * 1024:
@@ -252,6 +256,7 @@ def check_memory(results):
         add_result(results, STATUS_WARN, "Pamięć RAM", "Mało dostępnej pamięci RAM: %s" % format_bytes(available), details, "ram_low", context)
     else:
         add_result(results, STATUS_OK, "Pamięć RAM", "Dostępne: %s" % format_bytes(available), details)
+    results[-1]["metrics"] = {"ram": round(100.0 - percent, 2)}
 
 
 def check_time(results):
@@ -264,19 +269,36 @@ def check_time(results):
 
 def check_network(results):
     # Resolver and TLS run in a bounded child, including libc DNS lookup time.
-    code, output, error = run_command([sys.executable, os.path.join(PLUGIN_PATH, "runtime.py"), "network"], timeout=12)
+    code, output, error = run_command([runtime.python_command(), os.path.join(PLUGIN_PATH, "runtime.py"), "network"], timeout=12)
+    if code == 2:
+        add_result(results, STATUS_WARN, "DNS", L("DNS nie rozwiązał github.com", "DNS failed for github.com"),
+                   error or output, "dns_error", {"error": error})
+        return
+    if code in (0, 3, 4):
+        add_result(results, STATUS_OK, "DNS", L("Rozwiązano domenę github.com", "Resolved github.com"))
     if code == 0:
-        add_result(results, STATUS_OK, "DNS", L("Rozwiązano domenę github.com", "Resolved github.com"), output)
-        add_result(results, STATUS_OK, "Połączenie z internetem", L("TLS i certyfikat github.com: poprawne", "github.com TLS and certificate: passed"), output)
-    else:
-        add_result(results, STATUS_WARN, "Połączenie z internetem", L("Test GitHub nie powiódł się", "GitHub connectivity test failed"), error or output, "https_error", {"error": error or output})
+        add_result(results, STATUS_OK, "Połączenie z internetem", L("TLS i certyfikat github.com poprawne", "GitHub TLS and certificate verified"), output)
+        return
+    summary = {3: L("Nie udało się połączyć z github.com na porcie 443", "TCP connection to github.com:443 failed"),
+               4: L("Błąd połączenia TLS z github.com", "TLS connection to github.com failed"),
+               124: L("Przekroczono czas testu GitHub", "GitHub test timed out")}
+    add_result(results, STATUS_WARN, "Połączenie z internetem", summary.get(code, L("Test GitHub niedostępny", "GitHub test unavailable")),
+               error or output, "https_error", {"error": error or output})
 
 
 def check_opkg(results):
-    opkg = shutil.which("opkg") or "/usr/bin/opkg"
-    if not os.path.exists(opkg):
-        add_result(results, STATUS_ERROR, "Menedżer pakietów OPKG", "Nie znaleziono programu OPKG", opkg, "opkg_missing")
+    kind = runtime.package_kind()
+    if kind == "deb":
+        path = "/var/lib/dpkg/status"
+        available = os.path.isfile(path)
+        add_result(results, STATUS_OK if available else STATUS_WARN, "dpkg",
+                   L("Menedżer pakietów DEB", "DEB package manager") if available else
+                   L("Brak bazy dpkg", "Missing dpkg database"), path)
         return
+    if not kind:
+        add_result(results, STATUS_INFO, "Pakiety", L("Nie wykryto OPKG ani dpkg", "OPKG and dpkg not detected"))
+        return
+    opkg = shutil.which("opkg")
     lock_paths = ["/var/lib/opkg/lock", "/var/lock/opkg.lock", "/run/opkg.lock"]
     existing = [path for path in lock_paths if os.path.exists(path)]
     status_file = next((x for x in ("/var/lib/opkg/status", "/usr/lib/opkg/status") if os.path.isfile(x)), "/var/lib/opkg/status")
@@ -295,7 +317,7 @@ def check_opkg(results):
 
 def parse_bouquet_references(index_path):
     references = []
-    pattern = re.compile(r'FROM BOUQUET\s+"([^"]+)"', re.IGNORECASE)
+    pattern = repairs.REF
     for line in read_text(index_path).splitlines():
         match = pattern.search(line)
         if match:
@@ -310,7 +332,7 @@ def find_missing_bouquet_refs():
         if not os.path.exists(index):
             continue
         for filename in parse_bouquet_references(index):
-            if not os.path.exists(os.path.join(base, filename)):
+            if os.path.basename(filename) == filename and not os.path.exists(os.path.join(base, filename)):
                 missing.append((index, filename))
     return missing
 
@@ -324,13 +346,13 @@ def check_bouquets(results):
     existing_indexes = [path for path in indexes if os.path.exists(path)]
     for index in existing_indexes:
         references.extend(parse_bouquet_references(index))
-    lamedb = next((os.path.join(base, name) for name in ("lamedb", "lamedb5") if os.path.isfile(os.path.join(base, name))), os.path.join(base, "lamedb"))
+    lamedb = next((os.path.join(base, name) for name in ("lamedb", "lamedb5") if os.path.isfile(os.path.join(base, name)) and os.path.getsize(os.path.join(base, name))), os.path.join(base, "lamedb"))
     lamedb_size = os.path.getsize(lamedb) if os.path.exists(lamedb) else 0
     bouquet_files = glob.glob(os.path.join(base, "userbouquet.*"))
     details = "Indeksy bukietów: %d\nOdwołania do bukietów: %d\nPliki bukietów: %d\nBrakujące odwołania: %s\nPlik lamedb: %s" % (
         len(existing_indexes), len(references), len(bouquet_files), ", ".join(missing[:30]) if missing else "brak", format_bytes(lamedb_size) if lamedb_size else "brak lub pusty"
     )
-    if not existing_indexes or lamedb_size == 0:
+    if not existing_indexes or not any(os.path.getsize(path) for path in existing_indexes) or lamedb_size == 0:
         add_result(results, STATUS_ERROR, "Listy kanałów", "Brakuje głównych plików listy kanałów lub są one puste", details, "bouquet_core_missing")
     elif missing:
         add_result(results, STATUS_WARN, "Listy kanałów", "Brakujące odwołania do bukietów: %d" % len(missing), details, "bouquet_missing_refs", {"missing_count": len(missing), "missing": ", ".join(missing[:30])})
@@ -343,7 +365,9 @@ def check_tuner_config(results):
     nim_lines = [line for line in settings.splitlines() if line.startswith("config.Nims.")]
     scan_files = [path for path in ("/etc/tuxbox/satellites.xml", "/etc/tuxbox/cables.xml", "/etc/tuxbox/terrestrial.xml") if os.path.exists(path)]
     details = "Wpisy konfiguracji głowic: %d\nPliki danych skanowania:\n%s" % (len(nim_lines), "\n".join(scan_files) if scan_files else "brak")
-    if not nim_lines:
+    if not nim_lines and not parse_nim_sockets():
+        add_result(results, STATUS_INFO, "Konfiguracja głowic", L("Brak danych o głowicach DVB", "DVB configuration unavailable"), details)
+    elif not nim_lines:
         add_result(results, STATUS_WARN, "Konfiguracja głowic", "Nie znaleziono wpisów konfiguracji głowic", details, "tuner_missing")
     elif not scan_files:
         add_result(results, STATUS_WARN, "Konfiguracja głowic", "Ustawienia głowic istnieją, ale brakuje plików XML skanowania", details, "tuner_xml_missing")
@@ -457,20 +481,7 @@ def find_crashlogs():
 
 
 def check_temperature(results):
-    candidates = glob.glob("/sys/class/thermal/thermal_zone*/temp") + ["/proc/stb/sensors/temp0/value", "/proc/stb/fp/temp_sensor"]
-    readings = []
-    for path in candidates:
-        raw = read_text(path).strip()
-        if not raw:
-            continue
-        match = re.search(r"-?\d+(?:\.\d+)?", raw)
-        if not match:
-            continue
-        value = float(match.group(0))
-        if value > 1000:
-            value /= 1000.0
-        if -20 < value < 150:
-            readings.append((path, value))
+    readings = telemetry.temperatures()
     if not readings:
         add_result(results, STATUS_INFO, "Temperatura", "Czujnik temperatury jest niedostępny", "Nie znaleziono czytelnego czujnika temperatury.")
         return
@@ -482,6 +493,7 @@ def check_temperature(results):
         add_result(results, STATUS_WARN, "Temperatura", "Wysoka temperatura: %.1f °C" % highest, details, "temperature_high", {"temperature": "%.1f" % highest})
     else:
         add_result(results, STATUS_OK, "Temperatura", "%.1f °C" % highest, details)
+    results[-1]["metrics"] = {"temp": round(highest, 2)}
 
 
 def status_prefix(status):
@@ -527,14 +539,6 @@ def remove_inactive_opkg_locks():
     return []
 
 
-def cleanup_old_crashlogs(keep=3):
-    # Same age/symlink checks as flash cleanup; never touch active generic logs.
-    removed, failed, _ = perform_safe_flash_cleanup()
-    if failed:
-        raise RuntimeError("\n".join(failed))
-    return removed
-
-
 def restart_oscam_service():
     commands = [
         "/etc/init.d/softcam.oscam restart", "/etc/init.d/oscam restart", "systemctl restart oscam",
@@ -573,7 +577,7 @@ def network_diagnostic_text():
         code, output, error = run_command(command, timeout=5)
         lines.extend([" ".join(command), output or error, ""])
     lines.extend(["DNS: /etc/resolv.conf", read_text("/etc/resolv.conf", 65536), ""])
-    code, output, error = run_command([sys.executable, os.path.join(PLUGIN_PATH, "runtime.py"), "network"], timeout=12)
+    code, output, error = run_command([runtime.python_command(), os.path.join(PLUGIN_PATH, "runtime.py"), "network"], timeout=12)
     lines.extend(["DNS / TCP / TLS github.com:443", output or error,
                   L("Test dotyczy GitHub; nie ocenia wszystkich usług internetowych.", "This test covers GitHub, not every Internet service.")])
     return runtime.redact("\n".join(lines))
@@ -646,108 +650,6 @@ def largest_files_text(limit=20):
     return "\n".join(lines)
 
 
-class E2DoctorResultList(MenuList):
-    COLORS = {STATUS_OK: 0x0055FF55, STATUS_WARN: 0x00FFFF55, STATUS_ERROR: 0x00FF5555, STATUS_INFO: 0x00BBDDEE}
-
-    def __init__(self, entries=None):
-        MenuList.__init__(self, entries or [], enableWrapAround=False, content=eListboxPythonMultiContent)
-        self.l.setFont(0, gFont("Regular", 25))
-        self.l.setItemHeight(42)
-        self.l.setBuildFunc(self.build_entry)
-
-    def build_entry(self, status, text):
-        color = self.COLORS.get(status, 0x00FFFFFF)
-        return [None, MultiContentEntryText(pos=(8, 0), size=(1058, 42), font=0, flags=RT_HALIGN_LEFT | RT_VALIGN_CENTER, text=text, color=color, color_sel=color)]
-
-
-class E2DoctorMain(Screen):
-    skin = """
-    <screen name="E2DoctorMain" position="center,center" size="1180,680" title="E2 Doctor">
-        <widget name="title" position="35,18" size="1110,50" font="Regular;38" halign="center" />
-        <widget name="subtitle" position="35,70" size="1110,34" font="Regular;23" halign="center" foregroundColor="#bbbbbb" />
-        <widget name="status" position="45,115" size="1090,42" font="Regular;23" halign="center" />
-        <widget name="list" position="45,170" size="1090,380" scrollbarMode="showOnDemand" />
-        <widget source="key_red" render="Label" position="25,580" size="220,42" font="Regular;24" halign="center" foregroundColor="#ff5555" />
-        <widget source="key_green" render="Label" position="270,580" size="285,42" font="Regular;24" halign="center" foregroundColor="#55ff55" />
-        <widget source="key_yellow" render="Label" position="580,580" size="220,42" font="Regular;24" halign="center" foregroundColor="#ffff55" />
-        <widget source="key_blue" render="Label" position="825,580" size="220,42" font="Regular;24" halign="center" foregroundColor="#5599ff" />
-        <widget name="footer" position="35,635" size="1110,28" font="Regular;20" halign="center" foregroundColor="#999999" />
-    </screen>
-    """
-
-    def __init__(self, session):
-        Screen.__init__(self, session)
-        self.results = []
-        self["title"] = Label(tr("title"))
-        self["subtitle"] = Label(tr("subtitle"))
-        self["status"] = Label(tr("no_result"))
-        self["footer"] = Label(tr("footer", version=PLUGIN_VERSION, author=PLUGIN_AUTHOR))
-        self["key_red"] = StaticText(tr("scan"))
-        self["key_green"] = StaticText(tr("details"))
-        self["key_yellow"] = StaticText(tr("report"))
-        self["key_blue"] = StaticText(tr("exit"))
-        self["list"] = E2DoctorResultList([])
-        self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions", "MenuActions", "InfoActions"],
-            {"red": self.scan, "green": self.show_details, "yellow": self.create_report, "blue": self.close, "ok": self.show_details, "cancel": self.close, "menu": self.open_tools, "info": self.open_tools},
-            -1,
-        )
-        self.onShown.append(self.first_scan)
-        self._first_scan_done = False
-
-    def first_scan(self):
-        if not self._first_scan_done:
-            self._first_scan_done = True
-            self.scan()
-
-    def scan(self):
-        self["status"].setText(tr("scanning"))
-        try:
-            self.results = run_all_checks()
-            rows = []
-            for item in self.results:
-                text = "%s  %s — %s" % (status_prefix(item["status"]), item["title"], item["summary"])
-                rows.append((item["status"], text))
-            self["list"].setList(rows)
-            ok = len([item for item in self.results if item["status"] == STATUS_OK])
-            info = len([item for item in self.results if item["status"] == STATUS_INFO])
-            warn = len([item for item in self.results if item["status"] == STATUS_WARN])
-            err = len([item for item in self.results if item["status"] == STATUS_ERROR])
-            self["status"].setText(tr("done", ok=ok, info=info, warn=warn, err=err))
-        except Exception as error:
-            self["status"].setText("Błąd diagnostyki: %s" % error)
-            self.session.open(MessageBox, traceback.format_exc(), MessageBox.TYPE_ERROR)
-
-    def show_details(self):
-        if not self.results:
-            self.session.open(MessageBox, tr("no_result"), MessageBox.TYPE_INFO, timeout=5)
-            return
-        index = self["list"].getSelectedIndex()
-        if index < 0 or index >= len(self.results):
-            return
-        self.session.openWithCallback(self.solution_closed, E2DoctorSolutionScreen, self.results[index])
-
-    def solution_closed(self, changed=False):
-        if changed:
-            self.scan()
-
-    def create_report(self):
-        if not self.results:
-            self.scan()
-        try:
-            path = make_report(self.results)
-            self.session.open(MessageBox, tr("report_saved", path=path), MessageBox.TYPE_INFO)
-        except Exception as error:
-            self.session.open(MessageBox, tr("report_failed", error=str(error)), MessageBox.TYPE_ERROR)
-
-    def open_tools(self):
-        self.session.open(E2DoctorTools)
-
-
-# -----------------------------------------------------------------------------
-# E2 Doctor 2.1 - panel diagnostyczny, centrum naprawy i tryb awaryjny
-# -----------------------------------------------------------------------------
-
 import ast
 import hashlib
 import io
@@ -757,12 +659,10 @@ from Components.Pixmap import Pixmap
 from Components.ProgressBar import ProgressBar
 
 try:
-    from enigma import eTimer, getDesktop, RT_HALIGN_RIGHT, RT_VALIGN_TOP
+    from enigma import eTimer, getDesktop
 except Exception:
     eTimer = None
     getDesktop = None
-    RT_HALIGN_RIGHT = 1
-    RT_VALIGN_TOP = 0
 
 TEXTS.update({
     "subtitle": "Centrum diagnostyki i bezpiecznej naprawy Enigma2",
@@ -791,6 +691,7 @@ DEFAULT_SETTINGS = {
 
 MODULE_BY_TITLE = {
     "System / Python": "system",
+    "Cache Python 3": "system",
     "Pamięć flash": "system",
     "Pamięć RAM": "system",
     "Data i czas systemowy": "system",
@@ -805,6 +706,9 @@ MODULE_BY_TITLE = {
     "Nośniki i punkty montowania": "storage",
     "Stan systemów plików": "storage",
     "Menedżer pakietów OPKG": "packages",
+    "dpkg": "packages",
+    "Pakiety": "packages",
+    "DEB": "packages",
     "Spójność pakietów OPKG": "packages",
     "OSCam": "oscam",
     "Crashlogi Enigma2": "crashlogs",
@@ -824,9 +728,9 @@ STATUS_COLORS = {
 def ensure_state_dirs():
     try:
         if not os.path.isdir(E2D_STATE_DIR):
-            os.makedirs(E2D_STATE_DIR)
+            os.makedirs(E2D_STATE_DIR, mode=0o700)
         if not os.path.isdir(E2D_BACKUP_DIR):
-            os.makedirs(E2D_BACKUP_DIR)
+            os.makedirs(E2D_BACKUP_DIR, mode=0o700)
     except Exception:
         pass
 
@@ -865,6 +769,7 @@ def save_e2doctor_settings(settings):
     merged = dict(DEFAULT_SETTINGS)
     merged.update(settings or {})
     save_json_file(E2D_SETTINGS_FILE, merged)
+    refresh_language(merged)
 
 
 def issue_key(item):
@@ -916,13 +821,15 @@ def compact_snapshot(results):
                 "title": item.get("title", ""),
                 "module": item.get("module", "other"),
                 "status": item.get("status", STATUS_INFO),
-                "summary": item.get("summary", ""),
+                "summary": runtime.redact(item.get("summary", "")),
             })
     distro, version, build = get_image_info()
     return {
         "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "epoch": int(time.time()),
         "score": score,
+        "metrics": {k: v for item in results for k, v in (item.get("metrics") or {}).items()
+                    if k in ("ram", "flash", "temp") and type(v) in (float, int)},
         "grade": health_grade(score),
         "counts": counts,
         "issues": issues,
@@ -934,7 +841,17 @@ def compact_snapshot(results):
 
 def load_history():
     value = load_json_file(E2D_HISTORY_FILE, [])
-    return value if isinstance(value, list) else []
+    if not isinstance(value, list):
+        return []
+    valid = []
+    for item in value:
+        if not isinstance(item, dict) or type(item.get("score")) is not int:
+            continue
+        counts, issues = item.get("counts"), item.get("issues")
+        if (isinstance(counts, dict) and all(type(n) is int for n in counts.values())
+                and isinstance(issues, list) and all(isinstance(issue, dict) for issue in issues)):
+            valid.append(item)
+    return valid[:50]
 
 
 def snapshot_signature(snapshot):
@@ -952,7 +869,7 @@ def save_history_snapshot(results, force=False):
         last = history[0]
         same = snapshot_signature(last) == snapshot_signature(snapshot)
         age = int(time.time()) - int(last.get("epoch", 0) or 0)
-        if same and age < 6 * 3600:
+        if same and 0 <= age < 300:
             return last
     history.insert(0, snapshot)
     history = history[:limit]
@@ -989,7 +906,7 @@ def last_reversible_operation():
 def mark_operation_undone(target):
     operations = load_operations()
     for operation in operations:
-        if operation.get("epoch") == target.get("epoch") and operation.get("type") == target.get("type"):
+        if operation == target:
             operation["undone"] = True
             operation["undone_timestamp"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             break
@@ -1003,31 +920,23 @@ def rollback_last_operation():
     data = operation.get("data") or {}
     operation_type = operation.get("type")
     if operation_type == "restore_files":
-        entries = data.get("files", [])
-        staged = []
-        for entry in entries:
-            source, target = entry.get("backup"), entry.get("original")
-            if not source or target not in ("/etc/enigma2/bouquets.tv", "/etc/enigma2/bouquets.radio"):
-                raise RuntimeError("Invalid bouquet backup manifest")
-            if not os.path.realpath(source).startswith(os.path.realpath(E2D_BACKUP_DIR) + os.sep):
-                raise RuntimeError("Backup is outside E2 Doctor backup directory")
-            with open(source, "r", encoding="utf-8") as handle:
-                staged.append((target, handle.read()))
-        if not staged:
-            raise RuntimeError("Backup files are no longer available")
-        for target, content in staged:
-            write_text_atomic(target, content)
-        restored = len(staged)
-        if eDVBDB is not None and data.get("reload_bouquets"):
-            db = eDVBDB.getInstance()
-            db.reloadServicelist()
-            db.reloadBouquets()
-        message = "Przywrócono plików: %d" % restored
+        restored = repairs.restore_bouquets(data.get("files", []), E2D_BACKUP_DIR)
+        message = L("Przywrócone pliki  %d", "Restored files  %d") % restored
+        if data.get("reload_bouquets"):
+            try:
+                reload_bouquets_safe()
+            except Exception:
+                message += L("\nPrzeładuj listę ręcznie.", "\nReload the list manually.")
     elif operation_type == "rename_plugin":
         disabled = data.get("disabled")
         original = data.get("original")
         if not disabled or not original or not os.path.isdir(disabled):
             raise RuntimeError("Wyłączony katalog wtyczki nie istnieje.")
+        root = os.path.realpath("/usr/lib/enigma2/python/Plugins/Extensions")
+        quarantine = os.path.join(os.path.dirname(os.path.dirname(root)), "e2doctor-disabled")
+        if (os.path.dirname(os.path.realpath(disabled)) != quarantine or os.path.islink(disabled)
+                or os.path.dirname(os.path.realpath(original)) != root):
+            raise RuntimeError("Invalid plug-in backup path")
         if os.path.exists(original):
             raise RuntimeError("Nie można przywrócić wtyczki, ponieważ katalog docelowy już istnieje.")
         os.rename(disabled, original)
@@ -1041,7 +950,7 @@ def rollback_last_operation():
 def check_system_load(results):
     try:
         load_raw = read_text("/proc/loadavg").strip().split()
-        load1 = float(load_raw[0]) if load_raw else 0.0
+        load1 = float(load_raw[0])
         load5 = float(load_raw[1]) if len(load_raw) > 1 else 0.0
         load15 = float(load_raw[2]) if len(load_raw) > 2 else 0.0
         cpus = os.cpu_count() or 1
@@ -1088,7 +997,7 @@ def parse_nim_sockets():
 def check_tuner_hardware(results):
     sockets = parse_nim_sockets()
     if not sockets:
-        add_result(results, STATUS_WARN, "Wykryte głowice", "System nie udostępnił listy głowic", "Plik /proc/bus/nim_sockets jest pusty lub niedostępny.", "tuner_hardware_missing")
+        add_result(results, STATUS_INFO, "Wykryte głowice", "System nie udostępnił listy głowic", "Plik /proc/bus/nim_sockets jest pusty lub niedostępny.", "tuner_hardware_missing")
         return
     lines = []
     for socket_item in sockets:
@@ -1101,50 +1010,25 @@ def check_tuner_hardware(results):
 
 
 def check_live_tuner(results, session=None):
-    if session is None:
-        add_result(results, STATUS_INFO, "Aktywna głowica i sygnał", "Brak sesji Enigma2 do odczytu sygnału", "Uruchom diagnostykę z panelu E2 Doctor podczas oglądania kanału.")
+    title = "Aktywna głowica i sygnał"
+    data = telemetry.frontend(session)
+    if not data:
+        add_result(results, STATUS_INFO, title, L("Brak bieżących danych DVB", "No live DVB readings"),
+                   L("IPTV i nagrania mogą nie korzystać z głowicy.", "IPTV and recordings may not use a tuner."))
         return
-    try:
-        service = session.nav.getCurrentService()
-        reference = session.nav.getCurrentlyPlayingServiceReference()
-        ref_text = reference.toString() if reference is not None else "brak"
-        if service is None:
-            add_result(results, STATUS_INFO, "Aktywna głowica i sygnał", "Nie jest odtwarzany kanał", "Brak aktywnej usługi.\nReferencja: %s" % ref_text)
-            return
-        frontend = service.frontendInfo()
-        data = frontend.getAll(True) if frontend is not None else None
-        if not data:
-            add_result(results, STATUS_INFO, "Aktywna głowica i sygnał", "Aktualna usługa nie korzysta z głowicy DVB", "Może to być kanał IPTV, nagranie lub odtwarzany plik.\nReferencja: %s" % ref_text)
-            return
-        locked = data.get("tuner_locked")
-        if locked is None:
-            locked = data.get("lock")
-        snr = data.get("snr")
-        snr_db = data.get("snr_db")
-        agc = data.get("agc")
-        ber = data.get("ber")
-        tuner_number = data.get("tuner_number", data.get("frontend_number", "?"))
-        system = data.get("system", data.get("tuner_type", "DVB"))
-        frequency = data.get("frequency", "?")
-        symbol_rate = data.get("symbol_rate", "?")
-        lines = [
-            "Aktywna głowica: %s" % tuner_number,
-            "System: %s" % system,
-            "LOCK: %s" % ("tak" if locked else "nie"),
-            "SNR: %s" % (snr_db if snr_db is not None else snr if snr is not None else "brak danych"),
-            "AGC: %s" % (agc if agc is not None else "brak danych"),
-            "BER: %s" % (ber if ber is not None else "brak danych"),
-            "Częstotliwość: %s" % frequency,
-            "Symbol rate: %s" % symbol_rate,
-            "Referencja: %s" % ref_text,
-        ]
-        summary = "Głowica %s | LOCK: %s" % (tuner_number, "tak" if locked else "nie")
-        if locked is False:
-            add_result(results, STATUS_WARN, "Aktywna głowica i sygnał", summary, "\n".join(lines), "tuner_no_lock")
-        else:
-            add_result(results, STATUS_OK, "Aktywna głowica i sygnał", summary, "\n".join(lines))
-    except Exception as error:
-        add_result(results, STATUS_INFO, "Aktywna głowica i sygnał", "Odczyt parametrów sygnału jest niedostępny", str(error))
+    lock = data.get("lock")
+    number = data.get("tuner_number", data.get("frontend_number", "?"))
+    state = {True: L("tak", "yes"), False: L("nie", "no"), None: "—"}[lock]
+    summary = L("Głowica %s  |  LOCK %s", "Tuner %s  |  LOCK %s") % (number, state)
+    lines = [summary, "System  %s" % data.get("tuner_type", data.get("system", "DVB"))]
+    for key, name, unit in (("snr", "SNR", "%"), ("db", "SNR", " dB"), ("agc", "AGC", "%"),
+                            ("ber", "BER", ""), ("frequency", L("Częstotliwość", "Frequency"), ""),
+                            ("symbol_rate", "Symbol rate", "")):
+        value = data.get(key)
+        if value is not None:
+            lines.append("%s  %s%s" % (name, round(value, 1) if isinstance(value, float) else value, unit))
+    status = {True: STATUS_OK, False: STATUS_WARN, None: STATUS_INFO}[lock]
+    add_result(results, status, title, summary, "\n".join(lines), "tuner_no_lock" if lock is False else None)
 
 
 def check_storage_health(results):
@@ -1187,11 +1071,15 @@ def check_storage_health(results):
     if warnings:
         add_result(results, STATUS_WARN, "Stan systemów plików", "Wykryto ostrzeżenia dotyczące nośników: %d" % len(warnings), "\n".join(details), "storage_warning", {"errors": "; ".join(warnings[:6])})
     else:
-        add_result(results, STATUS_OK, "Stan systemów plików", "Nie wykryto bieżących błędów nośników", "\n".join(details))
+        status = STATUS_OK if dmesg and code == 0 and not any("błąd odczytu" in x for x in details) else STATUS_INFO
+        message = L("Brak błędów w dostępnych danych", "No errors in available data") if status == STATUS_OK else L("Niepełne dane o nośnikach", "Partial storage data")
+        add_result(results, status, "Stan systemów plików", message, "\n".join(details))
 
 
 def parse_opkg_status():
-    content = read_text(next((x for x in ("/var/lib/opkg/status", "/usr/lib/opkg/status") if os.path.isfile(x)), "/var/lib/opkg/status"))
+    path = "/var/lib/dpkg/status" if runtime.package_kind() == "deb" else next(
+        (x for x in ("/var/lib/opkg/status", "/usr/lib/opkg/status") if os.path.isfile(x)), "/var/lib/opkg/status")
+    content = read_text(path)
     packages = []
     current = {}
     for line in content.splitlines() + [""]:
@@ -1216,21 +1104,26 @@ def parse_opkg_status():
 
 
 def check_opkg_integrity(results):
+    kind = runtime.package_kind()
+    if not kind:
+        return
+    title = "DEB" if kind == "deb" else "Spójność pakietów OPKG"
     packages = parse_opkg_status()
     if not packages:
-        add_result(results, STATUS_INFO, "Spójność pakietów OPKG", "Nie można przeanalizować bazy pakietów", "Brak czytelnych wpisów w /var/lib/opkg/status.")
+        add_result(results, STATUS_INFO, title, L("Brak czytelnej bazy pakietów", "No readable package database"))
         return
     broken = []
     for package in packages:
         status = package.get("status", "")
         if runtime.broken_package_status(status):
-            broken.append("%s: %s" % (package.get("package", "nieznany"), status))
-    details = "Zainstalowane wpisy: %d\nNieprawidłowe stany: %d" % (len(packages), len(broken))
+            broken.append("%s — %s" % (package.get("package", "?"), status))
+    details = L("Wpisy  %d\nNieprawidłowe stany  %d", "Entries  %d\nInvalid states  %d") % (len(packages), len(broken))
     if broken:
         details += "\n\n" + "\n".join(broken[:40])
-        add_result(results, STATUS_ERROR, "Spójność pakietów OPKG", "Wykryto pakiety w niepełnym stanie: %d" % len(broken), details, "opkg_broken", {"packages": ", ".join(broken[:10])})
+        add_result(results, STATUS_ERROR, title, L("Niepełne instalacje  %d", "Incomplete packages  %d") % len(broken),
+                   details, "opkg_broken" if kind == "ipk" else None, {"packages": ", ".join(broken[:10])})
     else:
-        add_result(results, STATUS_OK, "Spójność pakietów OPKG", "Baza pakietów nie zawiera niepełnych instalacji", details)
+        add_result(results, STATUS_OK, title, L("Brak niepełnych instalacji", "No incomplete installations"), details)
 
 
 def extract_traceback_context(content):
@@ -1395,13 +1288,25 @@ def check_crashlogs(results):
         add_result(results, status, "Crashlogi Enigma2", "Crashlogi: %d, brak jednoznacznego rozpoznania" % len(logs), details, "crash_generic", {"log_path": newest})
 
 
+def check_python_cache(results):
+    bad = repairs.cache_plan()
+    if bad:
+        add_result(results, STATUS_WARN, "Cache Python 3",
+                   L("Uszkodzone nagłówki PYC  %d", "Damaged PYC headers  %d") % len(bad),
+                   L("Użyj automatycznej naprawy (2).", "Use automatic repair (2).") +
+                   "\n" + "\n".join(x[2] for x in bad), "cache_invalid", safe_action="rebuild_cache")
+    else:
+        add_result(results, STATUS_INFO, "Cache Python 3",
+                   L("Nie wykryto błędnych nagłówków w sprawdzonych plikach", "No invalid headers found in checked files"))
+
+
 def run_all_checks(session=None, progress=None, cancel=None):
     results = []
     checks = [
         check_system, check_flash, check_memory, check_time, check_system_load,
         check_network, check_opkg, check_opkg_integrity, check_bouquets,
         check_tuner_config, check_tuner_hardware, check_mounts, check_storage_health,
-        check_epg, check_picons, check_oscam, check_crashlogs, check_temperature,
+        check_epg, check_picons, check_oscam, check_crashlogs, check_temperature, check_python_cache,
     ]
     for index, check in enumerate(checks):
         if cancel is not None and cancel.is_set():
@@ -1440,39 +1345,6 @@ def create_backup(paths, label):
     return backup_dir, copied
 
 
-def repair_missing_bouquet_refs():
-    base = "/etc/enigma2"
-    indexes = [path for path in (os.path.join(base, "bouquets.tv"), os.path.join(base, "bouquets.radio")) if os.path.isfile(path)]
-    missing_pairs = find_missing_bouquet_refs()
-    missing_set = set((index, filename) for index, filename in missing_pairs)
-    if not missing_set:
-        return 0, "Nie znaleziono brakujących odwołań."
-    backup_dir, copied = create_backup(indexes, "bukiety")
-    record_operation(
-        "Naprawa odwołań do bukietów",
-        "restore_files",
-        {"backup_dir": backup_dir, "files": copied, "reload_bouquets": True},
-        True,
-    )
-    pattern = re.compile(r'FROM BOUQUET\s+"([^"]+)"', re.IGNORECASE)
-    removed = 0
-    for index_path in indexes:
-        content = read_text(index_path)
-        output = []
-        for line in content.splitlines(True):
-            match = pattern.search(line)
-            if match and (index_path, match.group(1)) in missing_set:
-                removed += 1
-                continue
-            output.append(line)
-        write_text_atomic(index_path, "".join(output))
-    if eDVBDB is not None:
-        db = eDVBDB.getInstance()
-        db.reloadServicelist()
-        db.reloadBouquets()
-    return removed, backup_dir
-
-
 def disable_suspect_plugin(context):
     plugin_path = os.path.realpath((context or {}).get("plugin_path", ""))
     root = os.path.realpath("/usr/lib/enigma2/python/Plugins/Extensions")
@@ -1498,7 +1370,7 @@ def make_report(results):
     score = calculate_health_score(results)
     counts = result_counts(results)
     lines = [
-        "RAPORT DIAGNOSTYCZNY E2 DOCTOR 2.4.1",
+        "RAPORT DIAGNOSTYCZNY E2 DOCTOR 3.0.0",
         "=" * 78,
         "Utworzono: %s" % now.strftime("%Y-%m-%d %H:%M:%S"),
         "Wersja wtyczki: %s" % PLUGIN_VERSION,
@@ -1633,7 +1505,7 @@ def find_ipk_files():
             if depth >= 3:
                 dirs[:] = []
             for name in files:
-                if name.lower().endswith(".ipk"):
+                if name.lower().endswith((".ipk", ".deb")):
                     path = os.path.join(current, name)
                     try:
                         found.append((os.path.getmtime(path), path))
@@ -1665,6 +1537,10 @@ def parse_control_fields(text):
 
 def accepted_opkg_architectures():
     values = {"all", "noarch"}
+    if runtime.package_kind() == "deb":
+        code, arch, _ = run_command(["dpkg", "--print-architecture"], timeout=4)
+        if code == 0 and arch:
+            values.add(arch.strip())
     for path in glob.glob("/etc/opkg/*.conf") + ["/etc/opkg/arch.conf"]:
         for line in read_text(path).splitlines():
             match = re.match(r"\s*arch\s+(\S+)\s+", line)
@@ -1770,7 +1646,7 @@ def analyze_ipk(path):
         flags.append("Paczka ingeruje w wrażliwe ścieżki systemowe.")
         risk_points += min(45, 12 + len(risky_paths) * 4)
     if not architecture_ok:
-        flags.append("Architektura paczki nie występuje w konfiguracji OPKG tunera.")
+        flags.append("Architektura paczki nie pasuje do wykrytej konfiguracji.")
         risk_points += 40
     if py2_findings:
         flags.append("Wykryto możliwą niezgodność z Pythonem 3.")
@@ -1781,7 +1657,7 @@ def analyze_ipk(path):
     risk_points = min(100, risk_points)
     risk_label = "NISKIE" if risk_points < 25 else "ŚREDNIE" if risk_points < 55 else "WYSOKIE"
     lines = [
-        "E2 SAFE INSTALLER — ANALIZA PACZKI IPK",
+        "E2 SAFE INSTALLER — ANALIZA PACZKI IPK / DEB",
         "",
         "Plik: %s" % path,
         "Rozmiar paczki: %s" % format_bytes(os.path.getsize(path)),
@@ -1791,7 +1667,7 @@ def analyze_ipk(path):
         "Architektura: %s (%s)" % (package_arch, "zgodna" if architecture_ok else "NIEZGODNA"),
         "Opis: %s" % fields.get("description", "brak"),
         "Zależności: %s" % (", ".join(depends) if depends else "brak zadeklarowanych"),
-        "Brakujące zależności według bazy OPKG: %s" % (", ".join(missing_dependencies) if missing_dependencies else "nie wykryto"),
+        "Brakujące zależności według lokalnej bazy: %s" % (", ".join(missing_dependencies) if missing_dependencies else "nie wykryto"),
         "Pliki w paczce: %d" % len(files),
         "Pliki Python: %d" % py_files,
         "Szacowany rozmiar po rozpakowaniu: %s" % format_bytes(installed_size),
@@ -1854,141 +1730,6 @@ E2D_ITEM_H = 82 if E2D_FHD else 62
 E2D_FONT_TITLE = 34 if E2D_FHD else 27
 E2D_FONT_BODY = 28 if E2D_FHD else 22
 E2D_FONT_SMALL = 23 if E2D_FHD else 18
-E2D_LOGO_SIZE = 132 if E2D_FHD else 96
-E2D_LOGO_PATH = os.path.join(PLUGIN_PATH, "logo.png")
-
-
-def dashboard_skin():
-    w = E2D_UI_W
-    h = E2D_UI_H
-    m = E2D_MARGIN
-    header_h = 178 if E2D_FHD else 164
-    summary_y = header_h + 16
-    summary_h = 100 if E2D_FHD else 76
-    list_y = summary_y + summary_h + 14
-    footer_h = 72 if E2D_FHD else 54
-    footer_y = h - footer_h - 18
-    list_h = footer_y - list_y - 10
-    logo = E2D_LOGO_SIZE
-    score_x = w - m - (310 if E2D_FHD else 230)
-    score_w = 310 if E2D_FHD else 230
-    title_x = m + logo + 26
-    title_w = score_x - title_x - 24
-    card_gap = 12
-    card_w = int((w - 2 * m - 3 * card_gap) / 4)
-    return """
-    <screen name="E2DoctorDashboard" position="center,center" size="%(w)d,%(h)d" title="E2 Doctor" backgroundColor="#0D151C" flags="wfNoBorder">
-        <widget name="header_bg" position="0,0" size="%(w)d,%(header_h)d" backgroundColor="#13232F" transparent="0" />
-        <widget name="accent" position="0,0" size="10,%(header_h)d" backgroundColor="#29B8C7" transparent="0" />
-        <widget name="logo" position="%(m)d,%(logo_y)d" size="%(logo)d,%(logo)d" pixmap="%(logo_path)s" alphatest="blend" />
-        <widget name="title" position="%(title_x)d,%(title_y)d" size="%(title_w)d,58" font="Regular;%(main_title)d" foregroundColor="#FFFFFF" />
-        <widget name="subtitle" position="%(title_x)d,%(subtitle_y)d" size="%(title_w)d,42" font="Regular;%(body)d" foregroundColor="#AFC3D0" />
-        <widget name="change" position="%(title_x)d,%(change_y)d" size="%(title_w)d,38" font="Regular;%(small)d" foregroundColor="#72D1DA" />
-        <widget name="score_bg" position="%(score_x)d,18" size="%(score_w)d,%(score_h)d" backgroundColor="#0B1821" transparent="0" />
-        <widget name="score_title" position="%(score_x2)d,28" size="%(score_w2)d,32" font="Regular;%(small)d" halign="center" foregroundColor="#9CB3C1" />
-        <widget name="score_value" position="%(score_x2)d,58" size="%(score_w2)d,62" font="Regular;%(score_font)d" halign="center" foregroundColor="#FFFFFF" />
-        <widget name="score_grade" position="%(score_x2)d,%(score_grade_y)d" size="%(score_w2)d,32" font="Regular;%(small)d" halign="center" foregroundColor="#46D369" />
-        <widget name="score_bar" position="%(score_x3)d,%(score_bar_y)d" size="%(score_w3)d,12" borderWidth="1" />
-        <widget name="ok_bg" position="%(m)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#173B2A" transparent="0" />
-        <widget name="ok_count" position="%(m)d,%(count_y)d" size="%(card_w)d,42" font="Regular;%(count_font)d" halign="center" foregroundColor="#55E782" />
-        <widget name="ok_label" position="%(m)d,%(label_y)d" size="%(card_w)d,30" font="Regular;%(small)d" halign="center" foregroundColor="#B7DCC4" />
-        <widget name="info_bg" position="%(card2_x)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#173246" transparent="0" />
-        <widget name="info_count" position="%(card2_x)d,%(count_y)d" size="%(card_w)d,42" font="Regular;%(count_font)d" halign="center" foregroundColor="#58C7F2" />
-        <widget name="info_label" position="%(card2_x)d,%(label_y)d" size="%(card_w)d,30" font="Regular;%(small)d" halign="center" foregroundColor="#B7D1DF" />
-        <widget name="warn_bg" position="%(card3_x)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#443B18" transparent="0" />
-        <widget name="warn_count" position="%(card3_x)d,%(count_y)d" size="%(card_w)d,42" font="Regular;%(count_font)d" halign="center" foregroundColor="#F0D34F" />
-        <widget name="warn_label" position="%(card3_x)d,%(label_y)d" size="%(card_w)d,30" font="Regular;%(small)d" halign="center" foregroundColor="#E1D7AE" />
-        <widget name="error_bg" position="%(card4_x)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#482127" transparent="0" />
-        <widget name="error_count" position="%(card4_x)d,%(count_y)d" size="%(card_w)d,42" font="Regular;%(count_font)d" halign="center" foregroundColor="#FF6C74" />
-        <widget name="error_label" position="%(card4_x)d,%(label_y)d" size="%(card_w)d,30" font="Regular;%(small)d" halign="center" foregroundColor="#E4BDC0" />
-        <widget name="dashboard" position="%(m)d,%(list_y)d" size="%(list_w)d,%(list_h)d" scrollbarMode="showOnDemand" />
-        <widget name="footer_bg" position="0,%(footer_bg_y)d" size="%(w)d,%(footer_bg_h)d" backgroundColor="#101E27" transparent="0" />
-        <widget source="key_red" render="Label" position="%(red_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#FF6269" />
-        <widget source="key_green" render="Label" position="%(green_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#5DE684" />
-        <widget source="key_yellow" render="Label" position="%(yellow_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#F4D653" />
-        <widget source="key_blue" render="Label" position="%(blue_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#5DAEF2" />
-        <widget name="footer" position="%(m)d,%(version_y)d" size="%(list_w)d,26" font="Regular;%(small)d" halign="center" foregroundColor="#758B98" />
-    </screen>
-    """ % {
-        "w": w, "h": h, "m": m, "header_h": header_h,
-        "logo_y": 24 if E2D_FHD else 18, "logo": logo, "logo_path": E2D_LOGO_PATH,
-        "title_x": title_x, "title_y": 30 if E2D_FHD else 22, "title_w": title_w,
-        "main_title": 48 if E2D_FHD else 38, "subtitle_y": 88 if E2D_FHD else 66,
-        "body": E2D_FONT_BODY, "change_y": 132 if E2D_FHD else 98, "small": E2D_FONT_SMALL,
-        "score_x": score_x, "score_w": score_w, "score_h": 154 if E2D_FHD else 142,
-        "score_x2": score_x + 10, "score_w2": score_w - 20, "score_font": 48 if E2D_FHD else 36,
-        "score_grade_y": 120 if E2D_FHD else 108, "score_bar_y": 156 if E2D_FHD else 144,
-        "score_x3": score_x + 22, "score_w3": score_w - 44,
-        "summary_y": summary_y, "summary_h": summary_h, "card_w": card_w,
-        "card2_x": m + card_w + card_gap, "card3_x": m + 2 * (card_w + card_gap),
-        "card4_x": m + 3 * (card_w + card_gap),
-        "count_y": summary_y + (13 if E2D_FHD else 7), "label_y": summary_y + (58 if E2D_FHD else 43),
-        "count_font": 34 if E2D_FHD else 27,
-        "list_y": list_y, "list_w": E2D_LIST_W, "list_h": list_h,
-        "footer_bg_y": footer_y - 10, "footer_bg_h": h - footer_y + 10,
-        "footer_y": footer_y, "key_h": 42 if E2D_FHD else 34,
-        "key_w": int((w - 2 * m) / 4), "red_x": m,
-        "green_x": m + int((w - 2 * m) / 4), "yellow_x": m + 2 * int((w - 2 * m) / 4),
-        "blue_x": m + 3 * int((w - 2 * m) / 4), "version_y": h - 28,
-    }
-
-
-def standard_text_skin(screen_name, title_height=None):
-    w = E2D_UI_W
-    h = E2D_UI_H
-    m = E2D_MARGIN
-    footer_y = h - (76 if E2D_FHD else 58)
-    return """
-    <screen name="%(name)s" position="center,center" size="%(w)d,%(h)d" title="E2 Doctor" backgroundColor="#0D151C" flags="wfNoBorder">
-        <widget name="header_bg" position="0,0" size="%(w)d,%(header_h)d" backgroundColor="#13232F" transparent="0" />
-        <widget name="accent" position="0,0" size="10,%(header_h)d" backgroundColor="#29B8C7" transparent="0" />
-        <widget name="title" position="%(m)d,18" size="%(content_w)d,52" font="Regular;%(title_font)d" halign="center" foregroundColor="#FFFFFF" />
-        <widget name="status" position="%(m)d,72" size="%(content_w)d,36" font="Regular;%(small)d" halign="center" foregroundColor="#AFC3D0" />
-        <widget name="body" position="%(m)d,122" size="%(content_w)d,%(body_h)d" font="Regular;%(body_font)d" scrollbarMode="showOnDemand" />
-        <widget name="footer_bg" position="0,%(footer_bg_y)d" size="%(w)d,%(footer_bg_h)d" backgroundColor="#101E27" transparent="0" />
-        <widget source="key_red" render="Label" position="%(m)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#FF6269" />
-        <widget source="key_green" render="Label" position="%(green_x)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#5DE684" />
-        <widget source="key_yellow" render="Label" position="%(yellow_x)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#F4D653" />
-        <widget source="key_blue" render="Label" position="%(blue_x)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#5DAEF2" />
-    </screen>
-    """ % {
-        "name": screen_name, "w": w, "h": h, "m": m, "header_h": 112 if E2D_FHD else 108,
-        "content_w": w - 2 * m, "title_font": 38 if E2D_FHD else 32, "small": E2D_FONT_SMALL,
-        "body_h": footer_y - 138, "body_font": E2D_FONT_BODY,
-        "footer_bg_y": footer_y - 10, "footer_bg_h": h - footer_y + 10, "footer_y": footer_y,
-        "key_w": int((w - 2 * m) / 4), "green_x": m + int((w - 2 * m) / 4),
-        "yellow_x": m + 2 * int((w - 2 * m) / 4), "blue_x": m + 3 * int((w - 2 * m) / 4),
-    }
-
-
-def results_skin():
-    w = E2D_UI_W
-    h = E2D_UI_H
-    m = E2D_MARGIN
-    footer_y = h - (76 if E2D_FHD else 58)
-    return """
-    <screen name="E2DoctorResultsScreen" position="center,center" size="%(w)d,%(h)d" title="E2 Doctor" backgroundColor="#0D151C" flags="wfNoBorder">
-        <widget name="header_bg" position="0,0" size="%(w)d,112" backgroundColor="#13232F" transparent="0" />
-        <widget name="accent" position="0,0" size="10,112" backgroundColor="#29B8C7" transparent="0" />
-        <widget name="title" position="%(m)d,18" size="%(content_w)d,48" font="Regular;%(title_font)d" halign="center" foregroundColor="#FFFFFF" />
-        <widget name="status" position="%(m)d,68" size="%(content_w)d,34" font="Regular;%(small)d" halign="center" foregroundColor="#AFC3D0" />
-        <widget name="list" position="%(m)d,126" size="%(content_w)d,%(list_h)d" scrollbarMode="showOnDemand" />
-        <widget name="footer_bg" position="0,%(footer_bg_y)d" size="%(w)d,%(footer_bg_h)d" backgroundColor="#101E27" transparent="0" />
-        <widget source="key_red" render="Label" position="%(m)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#FF6269" />
-        <widget source="key_green" render="Label" position="%(green_x)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#5DE684" />
-        <widget source="key_yellow" render="Label" position="%(yellow_x)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#F4D653" />
-        <widget source="key_blue" render="Label" position="%(blue_x)d,%(footer_y)d" size="%(key_w)d,42" font="Regular;%(body_font)d" halign="center" foregroundColor="#5DAEF2" />
-    </screen>
-    """ % {
-        "w": w, "h": h, "m": m, "content_w": w - 2 * m,
-        "title_font": 38 if E2D_FHD else 32, "small": E2D_FONT_SMALL,
-        "list_h": footer_y - 142, "footer_bg_y": footer_y - 10, "footer_bg_h": h - footer_y + 10,
-        "footer_y": footer_y, "body_font": E2D_FONT_BODY,
-        "key_w": int((w - 2 * m) / 4), "green_x": m + int((w - 2 * m) / 4),
-        "yellow_x": m + 2 * int((w - 2 * m) / 4), "blue_x": m + 3 * int((w - 2 * m) / 4),
-    }
-
-
 class E2DoctorV2ResultList(MenuList):
     def __init__(self, entries=None):
         MenuList.__init__(self, entries or [], enableWrapAround=False, content=eListboxPythonMultiContent)
@@ -2009,232 +1750,8 @@ class E2DoctorV2ResultList(MenuList):
         ]
 
 
-class E2DoctorHistoryScreen(Screen):
-    skin = results_skin().replace('name="E2DoctorResultsScreen"', 'name="E2DoctorHistoryScreen"')
 
-    def __init__(self, session):
-        Screen.__init__(self, session)
-        self.history = load_history()
-        self["header_bg"] = Label("")
-        self["accent"] = Label("")
-        self["footer_bg"] = Label("")
-        self["title"] = Label("Historia stanu dekodera")
-        self["status"] = Label("Porównuj wyniki i sprawdzaj, co zmieniło się w systemie")
-        self.entries = []
-        for index, snapshot in enumerate(self.history):
-            counts = snapshot.get("counts") or {}
-            title = "%s — %d/100 (%s)" % (snapshot.get("timestamp", "brak daty"), snapshot.get("score", 0), snapshot.get("grade", ""))
-            summary = "Błędy %d | Ostrzeżenia %d | %s" % (
-                counts.get(STATUS_ERROR, 0), counts.get(STATUS_WARN, 0), snapshot.get("system", "Enigma2")
-            )
-            status = STATUS_ERROR if counts.get(STATUS_ERROR, 0) else STATUS_WARN if counts.get(STATUS_WARN, 0) else STATUS_OK
-            self.entries.append((status, title, summary))
-        if not self.entries:
-            self.entries.append((STATUS_INFO, "Brak zapisanej historii", "Uruchom pełny skan E2 Doctor."))
-        self["list"] = E2DoctorV2ResultList(self.entries)
-        self["key_red"] = StaticText("Wróć")
-        self["key_green"] = StaticText("Szczegóły")
-        self["key_yellow"] = StaticText("Wyczyść historię")
-        self["key_blue"] = StaticText("Wyjście")
-        self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions"],
-            {
-                "cancel": self.close, "red": self.close, "blue": self.close,
-                "ok": self.show_selected, "green": self.show_selected, "yellow": self.confirm_clear,
-            },
-            -1,
-        )
-
-    def show_selected(self):
-        index = self["list"].getSelectedIndex()
-        if not self.history or index < 0 or index >= len(self.history):
-            return
-        snapshot = self.history[index]
-        previous = self.history[index + 1] if index + 1 < len(self.history) else None
-        counts = snapshot.get("counts") or {}
-        lines = [
-            "SKAN: %s" % snapshot.get("timestamp", ""),
-            "Wynik: %d/100 — %s" % (snapshot.get("score", 0), snapshot.get("grade", "")),
-            "System: %s | Python %s" % (snapshot.get("system", ""), snapshot.get("python", "")),
-            "OK: %d | Informacje: %d | Ostrzeżenia: %d | Błędy: %d" % (
-                counts.get(STATUS_OK, 0), counts.get(STATUS_INFO, 0), counts.get(STATUS_WARN, 0), counts.get(STATUS_ERROR, 0)
-            ),
-            "",
-            "PORÓWNANIE Z POPRZEDNIM SKANEM",
-            compare_snapshots(snapshot, previous),
-            "",
-            "WYKRYTE PROBLEMY",
-        ]
-        issues = snapshot.get("issues") or []
-        if issues:
-            for issue in issues:
-                lines.append("%s %s — %s" % (status_prefix(issue.get("status")), issue.get("title", ""), issue.get("summary", "")))
-        else:
-            lines.append("Brak ostrzeżeń i błędów.")
-        self.session.open(E2DoctorTextScreen, "Historia — %s" % snapshot.get("timestamp", ""), "\n".join(lines))
-
-    def confirm_clear(self):
-        if not self.history:
-            return
-        self.session.openWithCallback(self.clear_history, MessageBox, "Usunąć zapisaną historię skanów E2 Doctor?", MessageBox.TYPE_YESNO)
-
-    def clear_history(self, answer):
-        if answer:
-            try:
-                save_json_file(E2D_HISTORY_FILE, [])
-                self.session.openWithCallback(lambda *args: self.close(), MessageBox, "Historia została usunięta.", MessageBox.TYPE_INFO, timeout=6)
-            except Exception as error:
-                self.session.open(MessageBox, "Nie udało się usunąć historii:\n%s" % error, MessageBox.TYPE_ERROR)
-
-
-class E2DoctorIPKBrowser(Screen):
-    skin = results_skin().replace('name="E2DoctorResultsScreen"', 'name="E2DoctorIPKBrowser"')
-
-    def __init__(self, session):
-        Screen.__init__(self, session)
-        self.paths = []
-        self["header_bg"] = Label("")
-        self["accent"] = Label("")
-        self["footer_bg"] = Label("")
-        self["title"] = Label("E2 Safe Installer — analiza IPK")
-        self["status"] = Label("Analiza bez instalowania i bez modyfikowania systemu")
-        self["list"] = E2DoctorV2ResultList([])
-        self["key_red"] = StaticText("Wróć")
-        self["key_green"] = StaticText("Analizuj")
-        self["key_yellow"] = StaticText("Odśwież")
-        self["key_blue"] = StaticText("Wyjście")
-        self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions"],
-            {
-                "cancel": self.close, "red": self.close, "blue": self.close,
-                "ok": self.analyze_selected, "green": self.analyze_selected, "yellow": self.refresh,
-            },
-            -1,
-        )
-        self.refresh()
-
-    def refresh(self):
-        self.paths = find_ipk_files()
-        rows = []
-        for path in self.paths:
-            try:
-                summary = "%s | %s" % (format_bytes(os.path.getsize(path)), os.path.dirname(path))
-            except Exception:
-                summary = os.path.dirname(path)
-            rows.append((STATUS_INFO, os.path.basename(path), summary))
-        if not rows:
-            rows.append((STATUS_INFO, "Nie znaleziono paczek IPK", "Skopiuj plik IPK do /tmp lub na nośnik w /media."))
-        self["list"].setList(rows)
-        self["status"].setText("Znalezione paczki: %d | E2 Doctor nie instaluje wskazanego pliku" % len(self.paths))
-
-    def analyze_selected(self):
-        index = self["list"].getSelectedIndex()
-        if index < 0 or index >= len(self.paths):
-            return
-        path = self.paths[index]
-        try:
-            text = analyze_ipk(path)
-            self.session.open(E2DoctorTextScreen, "Analiza — %s" % os.path.basename(path), text, "E2 Safe Installer")
-        except Exception as error:
-            self.session.open(MessageBox, "Nie udało się przeanalizować paczki:\n%s" % error, MessageBox.TYPE_ERROR)
-
-
-class E2DoctorSettingsScreen(Screen):
-    skin = results_skin().replace('name="E2DoctorResultsScreen"', 'name="E2DoctorSettingsScreen"')
-
-    def __init__(self, session):
-        Screen.__init__(self, session)
-        self.settings = load_e2doctor_settings()
-        self.options = ["auto_scan", "monitor_enabled", "monitor_interval_hours", "history_limit"]
-        self["header_bg"] = Label("")
-        self["accent"] = Label("")
-        self["footer_bg"] = Label("")
-        self["title"] = Label("Ustawienia E2 Doctor")
-        self["status"] = Label("Lewo / prawo zmienia wartość. Zielony zapisuje ustawienia.")
-        self["list"] = E2DoctorV2ResultList([])
-        self["key_red"] = StaticText("Anuluj")
-        self["key_green"] = StaticText("Zapisz")
-        self["key_yellow"] = StaticText("Domyślne")
-        self["key_blue"] = StaticText("Wyjście")
-        self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions", "DirectionActions"],
-            {
-                "cancel": self.close, "red": self.close, "blue": self.close,
-                "green": self.save, "yellow": self.defaults,
-                "left": self.change_left, "right": self.change_right, "ok": self.change_right,
-            },
-            -1,
-        )
-        self.refresh()
-
-    def option_text(self, key):
-        if key == "auto_scan":
-            return "Automatyczny skan po otwarciu", "włączony" if self.settings.get(key) else "wyłączony"
-        if key == "monitor_enabled":
-            return "Monitor krytycznych problemów w tle", "włączony" if self.settings.get(key) else "wyłączony"
-        if key == "monitor_interval_hours":
-            return "Odstęp kontroli monitora", "%d godz." % self.settings.get(key, 6)
-        if key == "history_limit":
-            return "Liczba zapisanych skanów", "%d" % self.settings.get(key, 20)
-        return key, str(self.settings.get(key))
-
-    def refresh(self):
-        rows = []
-        for key in self.options:
-            title, value = self.option_text(key)
-            rows.append((STATUS_INFO, title, "Wartość: %s" % value))
-        self["list"].setList(rows)
-
-    def modify(self, direction):
-        index = self["list"].getSelectedIndex()
-        if index < 0 or index >= len(self.options):
-            return
-        key = self.options[index]
-        if key in ("auto_scan", "monitor_enabled"):
-            self.settings[key] = not bool(self.settings.get(key))
-        elif key == "monitor_interval_hours":
-            values = [1, 3, 6, 12, 24]
-            current = self.settings.get(key, 6)
-            try:
-                pos = values.index(current)
-            except Exception:
-                pos = 2
-            self.settings[key] = values[(pos + direction) % len(values)]
-        elif key == "history_limit":
-            values = [5, 10, 20, 30, 50]
-            current = self.settings.get(key, 20)
-            try:
-                pos = values.index(current)
-            except Exception:
-                pos = 2
-            self.settings[key] = values[(pos + direction) % len(values)]
-        self.refresh()
-        try:
-            self["list"].moveToIndex(index)
-        except Exception:
-            pass
-
-    def change_left(self):
-        self.modify(-1)
-
-    def change_right(self):
-        self.modify(1)
-
-    def defaults(self):
-        self.settings = dict(DEFAULT_SETTINGS)
-        self.refresh()
-
-    def save(self):
-        try:
-            save_e2doctor_settings(self.settings)
-            self.session.openWithCallback(lambda *args: self.close(True), MessageBox, "Ustawienia zostały zapisane.", MessageBox.TYPE_INFO, timeout=6)
-        except Exception as error:
-            self.session.open(MessageBox, "Nie udało się zapisać ustawień:\n%s" % error, MessageBox.TYPE_ERROR)
-
-
-class E2DoctorTools(Screen):
-    skin = results_skin().replace('name="E2DoctorResultsScreen"', 'name="E2DoctorTools"')
-
+class BaseTools(Screen):
     def __init__(self, session):
         Screen.__init__(self, session)
         self["header_bg"] = Label("")
@@ -2246,7 +1763,6 @@ class E2DoctorTools(Screen):
         self.tool_entries = [
             ("Przeładuj listę kanałów", "reload", "Bez usuwania list i ustawień tunera"),
             ("Sprawdź blokadę OPKG", "lock", "Tylko gdy OPKG nie jest uruchomiony"),
-            ("Usuń stare crashlogi", "logs", "Pozostawia 3 najnowsze pliki"),
             ("Uruchom ponownie OSCam", "oscam", "Wyszukuje dostępny skrypt startowy"),
             ("Pokaż procesy zużywające RAM", "processes", "Diagnostyka bez kończenia procesów"),
             ("Znajdź największe pliki", "files", "Analiza bez automatycznego usuwania"),
@@ -2255,6 +1771,8 @@ class E2DoctorTools(Screen):
             ("Ustawienia E2 Doctor", "settings", "Monitoring, historia i automatyczny skan"),
             ("Uruchom ponownie GUI", "gui", "Wymaga potwierdzenia"),
         ]
+        if runtime.package_kind() != "ipk":
+            self.tool_entries = [row for row in self.tool_entries if row[1] != "lock"]
         rows = [(STATUS_INFO, title, subtitle) for title, _, subtitle in self.tool_entries]
         self["list"] = E2DoctorV2ResultList(rows)
         self["key_red"] = StaticText("Wróć")
@@ -2272,77 +1790,24 @@ class E2DoctorTools(Screen):
         if index < 0 or index >= len(self.tool_entries):
             return
         action = self.tool_entries[index][1]
-        if action == "reload":
-            self.reload_bouquets()
-        elif action == "lock":
-            self.remove_lock()
-        elif action == "logs":
-            self.session.openWithCallback(self.logs_confirmed, MessageBox, "Usunąć stare crashlogi i pozostawić 3 najnowsze?", MessageBox.TYPE_YESNO)
-        elif action == "oscam":
-            self.session.openWithCallback(self.oscam_confirmed, MessageBox, "Uruchomić ponownie OSCam?", MessageBox.TYPE_YESNO)
-        elif action == "processes":
-            self.session.open(E2DoctorTextScreen, "Procesy i pamięć RAM", top_memory_processes_text())
-        elif action == "files":
-            self.session.open(E2DoctorTextScreen, "Największe pliki", largest_files_text())
-        elif action == "emergency":
-            self.make_emergency()
-        elif action == "rollback":
+        if action == "rollback":
             operation = last_reversible_operation()
             if not operation:
                 self.session.open(MessageBox, "Brak operacji możliwej do cofnięcia.", MessageBox.TYPE_INFO, timeout=6)
             else:
                 text = "Cofnąć operację?\n\n%s\nData: %s" % (operation.get("label", ""), operation.get("timestamp", ""))
-                self.session.openWithCallback(self.rollback_confirmed, MessageBox, text, MessageBox.TYPE_YESNO)
+                self.session.openWithCallback(self.rollback_confirmed, MessageBox, text, MessageBox.TYPE_YESNO, default=False)
         elif action == "settings":
             self.session.open(E2DoctorSettingsScreen)
         elif action == "gui":
             self.session.openWithCallback(self.gui_confirmed, MessageBox, "Uruchomić ponownie GUI Enigma2?", MessageBox.TYPE_YESNO)
 
-    def reload_bouquets(self):
-        try:
-            if eDVBDB is None:
-                raise RuntimeError("Interfejs eDVBDB jest niedostępny")
-            db = eDVBDB.getInstance()
-            db.reloadServicelist()
-            db.reloadBouquets()
-            self.session.open(MessageBox, "Lista kanałów została przeładowana.", MessageBox.TYPE_INFO, timeout=6)
-        except Exception as error:
-            self.session.open(MessageBox, "Operacja nie powiodła się:\n%s" % error, MessageBox.TYPE_ERROR)
-
-    def remove_lock(self):
-        try:
-            removed = remove_inactive_opkg_locks()
-            text = "Usunięto:\n%s" % "\n".join(removed) if removed else "Brak aktywnej blokady OPKG. Sam plik blokady może pozostać i nie jest błędem."
-            self.session.open(MessageBox, text, MessageBox.TYPE_INFO, timeout=7)
-        except Exception as error:
-            self.session.open(MessageBox, "Operacja nie powiodła się:\n%s" % error, MessageBox.TYPE_ERROR)
-
-    def logs_confirmed(self, answer):
-        if answer:
-            try:
-                removed = cleanup_old_crashlogs(3)
-                self.session.open(MessageBox, "Usunięto starych crashlogów: %d" % len(removed), MessageBox.TYPE_INFO, timeout=7)
-            except Exception as error:
-                self.session.open(MessageBox, "Operacja nie powiodła się:\n%s" % error, MessageBox.TYPE_ERROR)
-
-    def oscam_confirmed(self, answer):
-        if answer:
-            try:
-                command, _ = restart_oscam_service()
-                self.session.open(MessageBox, "OSCam został uruchomiony ponownie.\n%s" % command, MessageBox.TYPE_INFO, timeout=7)
-            except Exception as error:
-                self.session.open(MessageBox, "Operacja nie powiodła się:\n%s" % error, MessageBox.TYPE_ERROR)
-
-    def make_emergency(self):
-        try:
-            path = emergency_report()
-            self.session.open(MessageBox, "Raport awaryjny zapisano w:\n%s" % path, MessageBox.TYPE_INFO, timeout=9)
-        except Exception as error:
-            self.session.open(MessageBox, "Nie udało się utworzyć raportu:\n%s" % error, MessageBox.TYPE_ERROR)
-
     def rollback_confirmed(self, answer):
         if answer:
             try:
+                from .autofix import recording
+                if recording(self.session) is not False:
+                    raise RuntimeError(L("Sprawdź nagrywanie i timeshift.", "Check recordings and timeshift."))
                 message = rollback_last_operation()
                 self.session.openWithCallback(lambda *args: self.close(True), MessageBox, message, MessageBox.TYPE_INFO, timeout=9)
             except Exception as error:
@@ -2356,28 +1821,11 @@ class E2DoctorTools(Screen):
             except Exception as error:
                 self.session.open(MessageBox, "Restart GUI nie powiódł się:\n%s" % error, MessageBox.TYPE_ERROR)
 
-
-DASHBOARD_MODULES = [
-    ("problems", "Najważniejsze problemy", "Ostrzeżenia i błędy wymagające uwagi"),
-    ("system", "System i wydajność", "Python, flash, RAM, czas, temperatura i obciążenie"),
-    ("crashlogs", "Analizator crashlogów", "Wskazuje błąd, plik, linię i podejrzaną wtyczkę"),
-    ("network", "Sieć i internet", "Adresacja, DNS oraz połączenie HTTPS"),
-    ("channels", "Listy kanałów", "Indeksy bukietów, lamedb i martwe odwołania"),
-    ("tuners", "Głowice i sygnał", "Wykryte tunery, konfiguracja i bieżący LOCK"),
-    ("storage", "Nośniki i systemy plików", "Punkty montowania, miejsce i błędy zapisu"),
-    ("packages", "Pakiety OPKG", "Stan menedżera i niepełne instalacje"),
-    ("oscam", "OSCam", "Proces, pliki konfiguracji i bezpieczny restart"),
-    ("media", "EPG i picony", "Lokalizacja, rozmiar i podstawowa poprawność danych"),
-    ("history", "Historia stanu dekodera", "Porównanie skanów i wykrywanie nowych problemów"),
-    ("py3", "Zgodność wtyczek z Python 3", "Skan błędów składni i pozostałości Python 2"),
-    ("ipk", "E2 Safe Installer", "Analiza paczek IPK przed instalacją"),
-    ("tools", "Bezpieczne narzędzia", "Naprawy, raport awaryjny, cofanie zmian i ustawienia"),
-]
-
-
 class E2DoctorMonitor(object):
     def __init__(self, session):
-        self.session = session
+        from .dashboard import Worker
+        self.onClose = []
+        self.worker = Worker(self)
         self.timer = eTimer() if eTimer is not None else None
         if self.timer is not None:
             try:
@@ -2410,17 +1858,21 @@ class E2DoctorMonitor(object):
             free = stats.f_bavail * stats.f_frsize
             percent = free * 100.0 / (stats.f_blocks * stats.f_frsize) if stats.f_blocks else 0
             if free < 25 * 1024 * 1024 or percent < 3:
-                issues.append("Krytycznie mało miejsca we flashu: %s" % format_bytes(free))
+                issues.append(L("Krytycznie mało miejsca we flashu  %s", "Critically low flash space  %s") % format_bytes(free))
         except Exception:
             pass
         try:
             root_entry = next((item for item in get_mounts() if item[1] == "/"), None)
             if root_entry and "ro" in root_entry[3].split(","):
-                issues.append("Główny system plików jest tylko do odczytu")
+                issues.append(L("Główny system plików jest tylko do odczytu", "Root filesystem is read-only"))
         except Exception:
             pass
         if datetime.datetime.now().year < 2024:
-            issues.append("Nieprawidłowa data i czas systemowy")
+            issues.append(L("Nieprawidłowa data i czas systemowy", "Invalid system clock"))
+        readings = telemetry.temperatures()
+        highest = max((value for _, value in readings), default=None)
+        if highest is not None and highest >= 90:
+            issues.append(L("Wysoka temperatura  %.1f °C", "High temperature  %.1f °C") % highest)
         logs = find_crashlogs()
         if logs:
             try:
@@ -2434,35 +1886,38 @@ class E2DoctorMonitor(object):
         return issues
 
     def check(self):
+        if not load_e2doctor_settings().get("monitor_enabled", True):
+            self.schedule_next()
+        elif not self.worker.busy:
+            self.worker.start(self.critical_issues, self.finished)
+
+    def finished(self, issues, error):
         try:
             settings = load_e2doctor_settings()
-            if not settings.get("monitor_enabled", True):
-                self.schedule_next()
+            if error or not issues or not settings.get("monitor_enabled", True):
                 return
-            issues = self.critical_issues()
-            if issues:
-                now = int(time.time())
+            now = int(time.time())
+            try:
+                last_notice = int(read_text(E2D_LAST_NOTICE_FILE).strip() or 0)
+            except ValueError:
                 last_notice = 0
-                try:
-                    last_notice = int(read_text(E2D_LAST_NOTICE_FILE).strip() or 0)
-                except Exception:
-                    pass
-                interval = settings.get("monitor_interval_hours", 6) * 3600
-                if now - last_notice >= interval:
-                    ensure_state_dirs()
-                    try:
-                        with open(E2D_LAST_NOTICE_FILE, "w", encoding="utf-8") as handle:
-                            handle.write(str(now))
-                    except Exception:
-                        pass
-                    text = "E2 Doctor wykrył problem wymagający uwagi:\n\n%s\n\nOtwórz E2 Doctor, aby zobaczyć rozwiązanie." % "\n".join("- %s" % item for item in issues[:5])
-                    try:
-                        from Tools.Notifications import AddPopup
-                        AddPopup(text, MessageBox.TYPE_WARNING, 14, "E2DoctorMonitor")
-                    except Exception:
-                        pass
+            if 0 <= now - last_notice < settings["monitor_interval_hours"] * 3600 and last_notice:
+                return
+            from Tools.Notifications import AddPopup
+            text = L("E2 Doctor wykrył problem wymagający uwagi.", "E2 Doctor detected a problem.")
+            text += "\n\n" + "\n".join("- " + runtime.redact(translate_text(item)) for item in issues[:5])
+            AddPopup(text, MessageBox.TYPE_WARNING, 14, "E2DoctorMonitor")
+            ensure_state_dirs()
+            write_text_atomic(E2D_LAST_NOTICE_FILE, str(now))
+        except Exception:
+            pass
         finally:
             self.schedule_next()
+
+    def close(self):
+        if self.timer is not None:
+            self.timer.stop()
+        self.worker.close()
 
 
 E2D_MONITORS = []
@@ -2473,8 +1928,7 @@ def session_start(reason, session=None, **kwargs):
         E2D_MONITORS.append(E2DoctorMonitor(session))
     elif reason != 0:
         for monitor in E2D_MONITORS:
-            if monitor.timer is not None:
-                monitor.timer.stop()
+            monitor.close()
         E2D_MONITORS[:] = []
 
 
@@ -2554,39 +2008,27 @@ def safe_ram_refresh():
     return before, after
 
 
+LOG_DIRS = ("/home/root/logs", "/var/log", "/tmp")
+
+
 def safe_flash_cleanup_candidates():
     entries = []
-    for path in find_crashlogs()[3:]:
+    names = re.compile(r"^(?:enigma2[_-]?crash|enigma2_crashlog)(?:[_.-][a-zA-Z0-9_.-]+)?\.log$", re.I)
+    eligible = []
+    for path in find_crashlogs():
         try:
             info = os.lstat(path)
-            if stat.S_ISREG(info.st_mode) and _is_on_root_filesystem(path) and time.time() - info.st_mtime > 86400:
-                entries.append({"path": path, "category": "stary crashlog", "size": info.st_size,
-                                "identity": [info.st_dev, info.st_ino, info.st_size, info.st_mtime]})
+            if (names.fullmatch(os.path.basename(path)) and info.st_nlink == 1 and
+                    stat.S_ISREG(info.st_mode) and _is_on_root_filesystem(path)
+                    and os.path.dirname(path) in LOG_DIRS):
+                eligible.append((path, info))
         except OSError:
             pass
+    for path, info in eligible[3:]:
+        if time.time() - info.st_mtime > 86400:
+            entries.append({"path": path, "category": "stary crashlog", "size": info.st_size,
+                            "identity": repairs.identity(info)})
     return sorted(entries, key=lambda item: item["size"], reverse=True)
-
-
-def safe_flash_cleanup_preview():
-    entries = safe_flash_cleanup_candidates()
-    total = sum(item.get("size", 0) for item in entries)
-    lines = [
-        "BEZPIECZNE CZYSZCZENIE PAMIĘCI FLASH",
-        "",
-        "E2 Doctor nie usuwa ustawień Enigma2, list kanałów, EPG, piconów, wtyczek ani konfiguracji OSCam.",
-        "Usuwane mogą być wyłącznie crashlogi starsze niż 24 godziny (z zachowaniem trzech najnowszych).",
-        "",
-        "Znaleziono: %d plików | możliwe do odzyskania: %s" % (len(entries), format_bytes(total)),
-        "",
-    ]
-    if entries:
-        for item in entries[:80]:
-            lines.append("- %s | %s | %s" % (format_bytes(item.get("size", 0)), item.get("category", ""), item.get("path", "")))
-        if len(entries) > 80:
-            lines.append("... oraz %d kolejnych plików" % (len(entries) - 80))
-    else:
-        lines.append("Nie znaleziono plików kwalifikujących się do bezpiecznego usunięcia.")
-    return "\n".join(lines), entries, total
 
 
 def perform_safe_flash_cleanup(entries=None):
@@ -2600,14 +2042,18 @@ def perform_safe_flash_cleanup(entries=None):
             continue
         try:
             info = os.lstat(path)
-            if [info.st_dev, info.st_ino, info.st_size, info.st_mtime] != item["identity"] or not stat.S_ISREG(info.st_mode):
+            if repairs.identity(info) != item["identity"] or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 continue
             os.unlink(path)
             removed.append(path)
             recovered += info.st_size
         except OSError as error:
             failed.append("%s: %s" % (path, error))
-    record_operation("Czyszczenie starych crashlogów", "information", {"removed": removed, "failed": failed, "recovered": recovered}, False)
+    if removed or failed:
+        try:
+            record_operation("Czyszczenie starych crashlogów", "information", {"removed": removed, "failed": failed, "recovered": recovered}, False)
+        except OSError as error:
+            failed.append(L("Nie zapisano dziennika  ", "Journal write failed  ") + str(error))
     return removed, failed, recovered
 
 
@@ -2634,6 +2080,7 @@ def storage_diagnostic_text():
 
 
 ACTION_REGISTRY = {
+    "rebuild_cache": {"title": "Odbuduj cache Python 3", "description": "Skompiluj ponownie tylko pliki PYC z uszkodzonym nagłówkiem.", "status": STATUS_WARN},
     "safe_flash_cleanup": {
         "title": "Bezpiecznie oczyść pamięć flash",
         "description": "Usuń wyłącznie crashlogi starsze niż 24 godziny. Ustawienia oraz dane Enigma2 pozostają bez zmian.",
@@ -2672,9 +2119,9 @@ ACTION_REGISTRY = {
     },
     "remove_opkg_lock": {
         "title": "Sprawdź blokadę OPKG",
-        "description": "Usuń blokadę tylko wtedy, gdy menedżer pakietów nie jest uruchomiony.",
-        "status": STATUS_WARN,
-        "mutating": True,
+        "description": "Test dostępności blokady bez usuwania plików OPKG.",
+        "status": STATUS_INFO,
+        "mutating": False,
     },
     "restart_oscam": {
         "title": "Uruchom ponownie OSCam",
@@ -2797,41 +2244,6 @@ def quick_repair_entries(results):
 
 
 class E2DoctorActionMixin(object):
-    def request_action(self, action_name, item=None, on_done=None):
-        self._e2d_pending_action = action_name
-        self._e2d_pending_item = item or {}
-        self._e2d_pending_done = on_done
-
-        if action_name == "safe_flash_cleanup":
-            preview, entries, total = safe_flash_cleanup_preview()
-            self._e2d_flash_entries = entries
-            if not entries:
-                self.session.open(E2DoctorTextScreen, "Bezpieczne czyszczenie flash", preview, "Brak plików do usunięcia")
-                return
-            text = (
-                "E2 Doctor znalazł %d bezpiecznych plików o łącznym rozmiarze %s.\n\n"
-                "Usunięte zostaną wyłącznie crashlogi starsze niż 24 godziny. "
-                "Ustawienia, listy kanałów, wtyczki, EPG i picony pozostaną bez zmian.\n\nKontynuować?"
-            ) % (len(entries), format_bytes(total))
-            self.session.openWithCallback(self._confirmed_action, MessageBox, text, MessageBox.TYPE_YESNO)
-            return
-
-        confirmations = {
-            "safe_ram_refresh": "Bezpiecznie odświeżyć pamięć podręczną RAM?\n\nProcesy nie zostaną zakończone, a ustawienia nie zostaną zmienione.",
-            "repair_bouquet_refs": tr("confirm_repair_bouquets"),
-            "remove_opkg_lock": tr("confirm_remove_lock"),
-            "restart_oscam": tr("confirm_restart_oscam"),
-            "sync_time": tr("confirm_sync_time"),
-            "disable_suspect_plugin": "Tymczasowo wyłączyć podejrzaną wtyczkę %s?\n\nKatalog zostanie przeniesiony poza katalogi skanowane przez Enigma2. Operację można cofnąć w Narzędziach E2 Doctor." % (item or {}).get("context", {}).get("plugin", ""),
-            "cleanup_crashlogs": "Usunąć stare crashlogi i pozostawić trzy najnowsze?",
-            "reload_bouquets": "Przeładować listę kanałów bez usuwania ustawień i bukietów?",
-            "restart_gui": "Uruchomić ponownie GUI Enigma2?\n\nPrzed wykonaniem zakończ trwające nagrania i ważne operacje.",
-        }
-        if action_name in confirmations:
-            self.session.openWithCallback(self._confirmed_action, MessageBox, confirmations[action_name], MessageBox.TYPE_YESNO)
-        else:
-            self._execute_pending_action()
-
     def _confirmed_action(self, answer):
         if answer:
             self._execute_pending_action()
@@ -2848,67 +2260,26 @@ class E2DoctorActionMixin(object):
         box_type = MessageBox.TYPE_ERROR if error else MessageBox.TYPE_INFO
         self.session.openWithCallback(lambda *args: self._finish_action(changed), MessageBox, message, box_type, timeout=10 if not error else 0)
 
-    def _open_action_text(self, title, text, status="E2 Doctor 2.4.1"):
+    def _open_action_text(self, title, text, status="E2 Doctor " + PLUGIN_VERSION):
         self.session.openWithCallback(lambda *args: self._finish_action(False), E2DoctorTextScreen, title, text, status)
 
     def _execute_pending_action(self):
         action = getattr(self, "_e2d_pending_action", "")
         item = getattr(self, "_e2d_pending_item", {}) or {}
         try:
-            if action == "safe_flash_cleanup":
-                removed, failed, recovered = perform_safe_flash_cleanup(getattr(self, "_e2d_flash_entries", None))
-                text = "Bezpieczne czyszczenie zakończone.\n\nUsunięto plików: %d\nOdzyskano: %s" % (len(removed), format_bytes(recovered))
-                if failed:
-                    text += "\nNie udało się usunąć: %d" % len(failed)
-                self._show_action_message(text, True)
-            elif action == "find_large_files":
-                self._open_action_text("Największe pliki", largest_files_text(), "Analiza bez usuwania danych")
-            elif action == "safe_ram_refresh":
-                before, after = safe_ram_refresh()
-                difference = max(0, after - before)
-                self._show_action_message(
-                    "Pamięć podręczna została bezpiecznie odświeżona.\n\nDostępne przed: %s\nDostępne po: %s\nRóżnica: %s\n\nProcesy nie zostały zakończone." % (
-                        format_bytes(before), format_bytes(after), format_bytes(difference)
-                    ),
-                    True,
-                )
-            elif action == "show_processes":
-                self._open_action_text("Procesy i pamięć RAM", top_memory_processes_text(), "Diagnostyka bez kończenia procesów")
-            elif action == "repair_bouquet_refs":
-                removed, backup_dir = repair_missing_bouquet_refs()
-                self._show_action_message("Usunięto błędne odwołania: %d\nKopia bezpieczeństwa:\n%s" % (removed, backup_dir), True)
-            elif action == "reload_bouquets":
+            if action == "reload_bouquets":
                 reload_bouquets_safe()
                 self._show_action_message("Lista kanałów została przeładowana.\nNie usunięto bukietów ani ustawień tunera.", True)
-            elif action == "remove_opkg_lock":
-                removed = remove_inactive_opkg_locks()
-                if removed:
-                    self._show_action_message("Usunięto nieaktywne blokady OPKG:\n%s" % "\n".join(removed), True)
-                else:
-                    self._show_action_message("Brak aktywnej blokady OPKG. Sam plik blokady może pozostać i nie jest błędem.", False)
-            elif action == "restart_oscam":
-                command, _ = restart_oscam_service()
-                self._show_action_message("OSCam został uruchomiony ponownie.\nUżyte polecenie: %s" % command, True)
-            elif action == "sync_time":
-                command, _ = sync_system_time()
-                self._show_action_message("Uruchomiono synchronizację czasu.\nUżyte polecenie: %s" % command, True)
-            elif action == "network_test":
-                self._open_action_text("Rozszerzony test sieci", network_diagnostic_text(), "Test bez zmiany konfiguracji")
             elif action == "disable_suspect_plugin":
                 original, disabled = disable_suspect_plugin(item.get("context") or {})
                 self._show_action_message(
                     "Wtyczka została tymczasowo wyłączona.\n\nOryginał: %s\nWyłączony katalog: %s\n\nWykonaj restart GUI. Zmianę można cofnąć w Narzędziach." % (original, disabled),
                     True,
                 )
-            elif action == "cleanup_crashlogs":
-                removed = cleanup_old_crashlogs(3)
-                self._show_action_message("Usunięto starych crashlogów: %d\nPozostawiono trzy najnowsze." % len(removed), True)
-            elif action == "emergency_report":
-                path = emergency_report()
-                self._show_action_message("Raport awaryjny zapisano w:\n%s" % path, False)
-            elif action == "storage_diagnostic":
-                self._open_action_text("Nośniki i systemy plików", storage_diagnostic_text(), "Diagnostyka bez formatowania")
             elif action == "restart_gui":
+                from .autofix import recording
+                if recording(self.session) is not False:
+                    raise RuntimeError(L("Sprawdź nagrywanie i timeshift.", "Check recordings and timeshift."))
                 from Screens.Standby import TryQuitMainloop
                 self.session.open(TryQuitMainloop, 3)
             else:
@@ -2969,110 +2340,7 @@ def premium_results_skin(screen_name):
     }
 
 
-def dashboard_skin_21():
-    w, h, m = E2D_UI_W, E2D_UI_H, E2D_MARGIN
-    header_h = 220 if E2D_FHD else 176
-    summary_y = header_h + 12
-    summary_h = 92 if E2D_FHD else 70
-    banner_y = summary_y + summary_h + 10
-    banner_h = 52 if E2D_FHD else 42
-    list_y = banner_y + banner_h + 10
-    footer_h = 72 if E2D_FHD else 54
-    footer_y = h - footer_h - 18
-    list_h = footer_y - list_y - 8
-    logo_panel = 168 if E2D_FHD else 132
-    logo = E2D_LOGO_SIZE
-    logo_x = m + int((logo_panel - logo) / 2)
-    logo_y = int((header_h - logo) / 2)
-    score_w = 320 if E2D_FHD else 242
-    score_x = w - m - score_w
-    title_x = m + logo_panel + 26
-    title_w = score_x - title_x - 22
-    gap = 12
-    card_w = int((w - 2 * m - 3 * gap) / 4)
-    key_w = int((w - 2 * m) / 4)
-    return """
-    <screen name="E2DoctorDashboard" position="center,center" size="%(w)d,%(h)d" title="E2 Doctor" backgroundColor="#08131A" flags="wfNoBorder">
-        <widget name="header_bg" position="0,0" size="%(w)d,%(header_h)d" backgroundColor="#112734" transparent="0" />
-        <widget name="top_glow" position="0,0" size="%(w)d,6" backgroundColor="#29D4DE" transparent="0" />
-        <widget name="accent" position="0,0" size="12,%(header_h)d" backgroundColor="#00BCE8" transparent="0" />
-        <widget name="logo_panel" position="%(m)d,%(logo_panel_y)d" size="%(logo_panel)d,%(logo_panel)d" backgroundColor="#0B1D27" transparent="0" />
-        <widget name="logo_line" position="%(m)d,%(logo_line_y)d" size="%(logo_panel)d,4" backgroundColor="#00BCE8" transparent="0" />
-        <widget name="logo" position="%(logo_x)d,%(logo_y)d" size="%(logo)d,%(logo)d" pixmap="%(logo_path)s" alphatest="blend" />
-        <widget name="brand_badge" position="%(title_x)d,%(badge_y)d" size="%(title_w)d,30" font="Regular;%(tiny)d" foregroundColor="#5EE6EE" />
-        <widget name="title" position="%(title_x)d,%(title_y)d" size="%(title_w)d,58" font="Regular;%(main_title)d" foregroundColor="#FFFFFF" />
-        <widget name="subtitle" position="%(title_x)d,%(subtitle_y)d" size="%(title_w)d,38" font="Regular;%(body)d" foregroundColor="#B4C9D4" />
-        <widget name="change" position="%(title_x)d,%(change_y)d" size="%(title_w)d,34" font="Regular;%(small)d" foregroundColor="#78DCE4" />
-        <widget name="score_bg" position="%(score_x)d,%(score_y)d" size="%(score_w)d,%(score_h)d" backgroundColor="#081820" transparent="0" />
-        <widget name="score_top" position="%(score_x)d,%(score_y)d" size="%(score_w)d,5" backgroundColor="#00BCE8" transparent="0" />
-        <widget name="score_title" position="%(score_x2)d,%(score_title_y)d" size="%(score_w2)d,32" font="Regular;%(small)d" halign="center" foregroundColor="#A4BBC8" />
-        <widget name="score_value" position="%(score_x2)d,%(score_value_y)d" size="%(score_w2)d,60" font="Regular;%(score_font)d" halign="center" foregroundColor="#FFFFFF" />
-        <widget name="score_grade" position="%(score_x2)d,%(score_grade_y)d" size="%(score_w2)d,32" font="Regular;%(small)d" halign="center" foregroundColor="#62E28B" />
-        <widget name="score_bar" position="%(score_bar_x)d,%(score_bar_y)d" size="%(score_bar_w)d,12" borderWidth="1" />
-        <widget name="ok_bg" position="%(m)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#123827" transparent="0" />
-        <widget name="ok_line" position="%(m)d,%(summary_y)d" size="%(card_w)d,5" backgroundColor="#51E181" transparent="0" />
-        <widget name="ok_count" position="%(m)d,%(count_y)d" size="%(card_w)d,38" font="Regular;%(count_font)d" halign="center" foregroundColor="#5FE68A" />
-        <widget name="ok_label" position="%(m)d,%(label_y)d" size="%(card_w)d,27" font="Regular;%(small)d" halign="center" foregroundColor="#BEDDCA" />
-        <widget name="info_bg" position="%(card2_x)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#123249" transparent="0" />
-        <widget name="info_line" position="%(card2_x)d,%(summary_y)d" size="%(card_w)d,5" backgroundColor="#52BEF0" transparent="0" />
-        <widget name="info_count" position="%(card2_x)d,%(count_y)d" size="%(card_w)d,38" font="Regular;%(count_font)d" halign="center" foregroundColor="#61C8F4" />
-        <widget name="info_label" position="%(card2_x)d,%(label_y)d" size="%(card_w)d,27" font="Regular;%(small)d" halign="center" foregroundColor="#BBD3DF" />
-        <widget name="warn_bg" position="%(card3_x)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#423815" transparent="0" />
-        <widget name="warn_line" position="%(card3_x)d,%(summary_y)d" size="%(card_w)d,5" backgroundColor="#F2D14D" transparent="0" />
-        <widget name="warn_count" position="%(card3_x)d,%(count_y)d" size="%(card_w)d,38" font="Regular;%(count_font)d" halign="center" foregroundColor="#F5D85A" />
-        <widget name="warn_label" position="%(card3_x)d,%(label_y)d" size="%(card_w)d,27" font="Regular;%(small)d" halign="center" foregroundColor="#E4DAB2" />
-        <widget name="error_bg" position="%(card4_x)d,%(summary_y)d" size="%(card_w)d,%(summary_h)d" backgroundColor="#482027" transparent="0" />
-        <widget name="error_line" position="%(card4_x)d,%(summary_y)d" size="%(card_w)d,5" backgroundColor="#FF626B" transparent="0" />
-        <widget name="error_count" position="%(card4_x)d,%(count_y)d" size="%(card_w)d,38" font="Regular;%(count_font)d" halign="center" foregroundColor="#FF737A" />
-        <widget name="error_label" position="%(card4_x)d,%(label_y)d" size="%(card_w)d,27" font="Regular;%(small)d" halign="center" foregroundColor="#E9C0C4" />
-        <widget name="recommend_bg" position="%(m)d,%(banner_y)d" size="%(content_w)d,%(banner_h)d" backgroundColor="#173443" transparent="0" />
-        <widget name="recommend_line" position="%(m)d,%(banner_y)d" size="8,%(banner_h)d" backgroundColor="#00BCE8" transparent="0" />
-        <widget name="recommendation" position="%(recommend_x)d,%(recommend_text_y)d" size="%(recommend_w)d,30" font="Regular;%(small)d" foregroundColor="#E5F6F8" />
-        <widget name="dashboard" position="%(m)d,%(list_y)d" size="%(content_w)d,%(list_h)d" scrollbarMode="showOnDemand" />
-        <widget name="footer_bg" position="0,%(footer_bg_y)d" size="%(w)d,%(footer_bg_h)d" backgroundColor="#0F222C" transparent="0" />
-        <widget source="key_red" render="Label" position="%(m)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#FF6970" />
-        <widget source="key_green" render="Label" position="%(green_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#5BEA87" />
-        <widget source="key_yellow" render="Label" position="%(yellow_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#F4D85B" />
-        <widget source="key_blue" render="Label" position="%(blue_x)d,%(footer_y)d" size="%(key_w)d,%(key_h)d" font="Regular;%(body)d" halign="center" foregroundColor="#60B7F5" />
-        <widget name="footer" position="%(m)d,%(version_y)d" size="%(content_w)d,24" font="Regular;%(tiny)d" halign="center" foregroundColor="#7C95A3" />
-    </screen>
-    """ % {
-        "w": w, "h": h, "m": m, "header_h": header_h, "content_w": w - 2 * m,
-        "logo_panel": logo_panel, "logo_panel_y": int((header_h - logo_panel) / 2),
-        "logo_line_y": int((header_h - logo_panel) / 2), "logo_x": logo_x, "logo_y": logo_y,
-        "logo": logo, "logo_path": E2D_LOGO_PATH, "title_x": title_x, "title_w": title_w,
-        "badge_y": 24 if E2D_FHD else 17, "tiny": E2D_FONT_TINY,
-        "title_y": 53 if E2D_FHD else 39, "main_title": 52 if E2D_FHD else 41,
-        "subtitle_y": 112 if E2D_FHD else 84, "body": E2D_FONT_BODY,
-        "change_y": 158 if E2D_FHD else 122, "small": E2D_FONT_SMALL,
-        "score_x": score_x, "score_y": 24 if E2D_FHD else 18, "score_w": score_w,
-        "score_h": 176 if E2D_FHD else 140, "score_x2": score_x + 10, "score_w2": score_w - 20,
-        "score_title_y": 38 if E2D_FHD else 28, "score_value_y": 72 if E2D_FHD else 54,
-        "score_font": 54 if E2D_FHD else 40, "score_grade_y": 132 if E2D_FHD else 103,
-        "score_bar_x": score_x + 24, "score_bar_y": 178 if E2D_FHD else 139, "score_bar_w": score_w - 48,
-        "summary_y": summary_y, "summary_h": summary_h, "card_w": card_w,
-        "card2_x": m + card_w + gap, "card3_x": m + 2 * (card_w + gap), "card4_x": m + 3 * (card_w + gap),
-        "count_y": summary_y + (12 if E2D_FHD else 7), "label_y": summary_y + (54 if E2D_FHD else 40),
-        "count_font": 36 if E2D_FHD else 28, "banner_y": banner_y, "banner_h": banner_h,
-        "recommend_x": m + 22, "recommend_text_y": banner_y + (11 if E2D_FHD else 7), "recommend_w": w - 2 * m - 34,
-        "list_y": list_y, "list_h": list_h, "footer_bg_y": footer_y - 10, "footer_bg_h": h - footer_y + 10,
-        "footer_y": footer_y, "key_h": 42 if E2D_FHD else 34, "key_w": key_w,
-        "green_x": m + key_w, "yellow_x": m + 2 * key_w, "blue_x": m + 3 * key_w,
-        "version_y": h - 26,
-    }
-
-
-# Zachowujemy funkcjonalność ekranów 2.0, ale nadajemy im spójny wygląd 2.1.
-_E2DoctorHistoryScreen20 = E2DoctorHistoryScreen
-
-
-_E2DoctorIPKBrowser20 = E2DoctorIPKBrowser
-
-
-_E2DoctorSettingsScreen20 = E2DoctorSettingsScreen
-
-
-_E2DoctorTools20 = E2DoctorTools
+_E2DoctorTools20 = BaseTools
 class E2DoctorTools(E2DoctorActionMixin, _E2DoctorTools20):
     skin = premium_results_skin("E2DoctorTools")
 
@@ -3107,6 +2375,8 @@ class E2DoctorTools(E2DoctorActionMixin, _E2DoctorTools20):
 
 
 DASHBOARD_MODULES = [
+    ("live", "LIVE", "Wykresy i pomiary", ""),
+    ("auto", "AUTO", "Automatyczna naprawa", ""),
     ("repair", "FIX", "Centrum szybkiej naprawy", "Działania dopasowane do wykrytych problemów"),
     ("problems", "ALR", "Najważniejsze problemy", "Ostrzeżenia i błędy wymagające uwagi"),
     ("system", "SYS", "System i wydajność", "Python, flash, RAM, czas, temperatura i obciążenie"),
@@ -3133,220 +2403,12 @@ def module_results(results, key):
     return [item for item in results if item.get("module") == key]
 
 
-def module_badge(results, key):
-    if key == "repair":
-        count = len(quick_repair_entries(results))
-        if not results:
-            return STATUS_INFO, "URUCHOM SKAN"
-        if count:
-            return STATUS_WARN, "%d DZIAŁAŃ" % count
-        return STATUS_OK, "BRAK NAPRAW"
-    selected = module_results(results, key)
-    if key in ("history", "py3", "ipk", "tools"):
-        return STATUS_INFO, "OTWÓRZ"
-    if key == "problems" and not selected and results:
-        return STATUS_OK, "BRAK PROBLEMÓW"
-    if not selected:
-        return STATUS_INFO, "BRAK DANYCH"
-    worst = max((item.get("status", STATUS_INFO) for item in selected), key=lambda value: STATUS_RANK.get(value, 0))
-    errors = len([item for item in selected if item.get("status") == STATUS_ERROR])
-    warnings = len([item for item in selected if item.get("status") == STATUS_WARN])
-    if errors:
-        badge = "%d BŁĄD" % errors if errors == 1 else "%d BŁĘDY" % errors if 2 <= errors <= 4 else "%d BŁĘDÓW" % errors
-    elif warnings:
-        badge = "%d OSTRZEŻENIE" % warnings if warnings == 1 else "%d OSTRZEŻENIA" % warnings if 2 <= warnings <= 4 else "%d OSTRZEŻEŃ" % warnings
-    else:
-        badge = "DZIAŁA POPRAWNIE"
-    return worst, badge
-
-
-class E2DoctorDashboard(Screen):
-    skin = dashboard_skin_21()
-
-    def __init__(self, session):
-        Screen.__init__(self, session)
-        self.results = []
-        self.settings = load_e2doctor_settings()
-        self._scan_started = False
-        for name in (
-            "header_bg", "top_glow", "accent", "logo_panel", "logo_line", "score_bg", "score_top",
-            "ok_bg", "ok_line", "info_bg", "info_line", "warn_bg", "warn_line", "error_bg", "error_line",
-            "recommend_bg", "recommend_line", "footer_bg"
-        ):
-            self[name] = Label("")
-        self["logo"] = Pixmap()
-        self["brand_badge"] = Label("SMART DIAGNOSTICS  •  SAFE REPAIR  •  LIVE CARE")
-        self["title"] = Label("E2 Doctor")
-        self["subtitle"] = Label("Centrum diagnostyki i bezpiecznej naprawy Enigma2")
-        self["change"] = Label("Gotowy do pełnej kontroli tunera")
-        self["score_title"] = Label("KONDYCJA TUNERA")
-        self["score_value"] = Label("--/100")
-        self["score_grade"] = Label("BRAK SKANU")
-        self["score_bar"] = ProgressBar()
-        self["score_bar"].setValue(0)
-        self["ok_count"] = Label("0")
-        self["ok_label"] = Label("POPRAWNE")
-        self["info_count"] = Label("0")
-        self["info_label"] = Label("INFORMACJE")
-        self["warn_count"] = Label("0")
-        self["warn_label"] = Label("OSTRZEŻENIA")
-        self["error_count"] = Label("0")
-        self["error_label"] = Label("BŁĘDY")
-        self["recommendation"] = Label(dashboard_recommendation([]))
-        self["dashboard"] = E2DoctorDashboardList([])
-        self["key_red"] = StaticText("Skanuj")
-        self["key_green"] = StaticText("Otwórz / napraw")
-        self["key_yellow"] = StaticText("Raport")
-        self["key_blue"] = StaticText("Wyjście")
-        self["footer"] = Label("E2 Doctor %s  •  by %s  •  %s  •  MENU: ustawienia" % (PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_EMAIL))
-        self["actions"] = ActionMap(
-            ["OkCancelActions", "ColorActions", "MenuActions", "InfoActions"],
-            {
-                "cancel": self.close, "blue": self.close,
-                "red": self.scan, "green": self.open_selected, "ok": self.open_selected,
-                "yellow": self.save_report, "menu": self.open_settings, "info": self.open_tools,
-            },
-            -1,
-        )
-        self.refresh_dashboard()
-        self.onShown.append(self.first_show)
-
-    def first_show(self):
-        if self._scan_started:
-            return
-        self._scan_started = True
-        self.settings = load_e2doctor_settings()
-        if self.settings.get("auto_scan", True):
-            self.scan()
-        else:
-            self["change"].setText("Automatyczny skan jest wyłączony. Naciśnij czerwony przycisk.")
-
-    def scan(self):
-        self["change"].setText("Trwa pełna diagnostyka systemu...")
-        self["recommendation"].setText("ANALIZA: sprawdzanie systemu, sieci, list, głowic, nośników, OPKG i crashlogów...")
-        try:
-            previous_history = load_history()
-            self.results = run_all_checks(self.session)
-            current = compact_snapshot(self.results)
-            previous = previous_history[0] if previous_history else None
-            change_text = compare_snapshots(current, previous)
-            save_history_snapshot(self.results)
-            self.update_summary(change_text)
-            self.refresh_dashboard()
-        except Exception as error:
-            self["change"].setText("Błąd diagnostyki: %s" % error)
-            self["recommendation"].setText("Diagnostyka nie została ukończona. Otwórz raport błędu.")
-            self.session.open(MessageBox, "Diagnostyka nie powiodła się:\n%s\n\n%s" % (error, traceback.format_exc()), MessageBox.TYPE_ERROR)
-
-    def update_summary(self, change_text=None):
-        counts = result_counts(self.results)
-        score = calculate_health_score(self.results)
-        self["score_value"].setText("%d/100" % score)
-        self["score_grade"].setText(health_grade(score))
-        self["score_bar"].setValue(score)
-        self["ok_count"].setText(str(counts.get(STATUS_OK, 0)))
-        self["info_count"].setText(str(counts.get(STATUS_INFO, 0)))
-        self["warn_count"].setText(str(counts.get(STATUS_WARN, 0)))
-        self["error_count"].setText(str(counts.get(STATUS_ERROR, 0)))
-        self["change"].setText(change_text or current_change_summary(self.results))
-        self["recommendation"].setText(dashboard_recommendation(self.results))
-
-    def refresh_dashboard(self):
-        rows = []
-        for key, code, title, default_subtitle in DASHBOARD_MODULES:
-            status, badge = module_badge(self.results, key)
-            subtitle = module_subtitle(self.results, key, default_subtitle)
-            rows.append((key, code, title, subtitle, status, badge))
-        self["dashboard"].setList(rows)
-
-    def selected_key(self):
-        index = self["dashboard"].getSelectedIndex()
-        if 0 <= index < len(DASHBOARD_MODULES):
-            return DASHBOARD_MODULES[index][0]
-        return None
-
-    def open_selected(self):
-        key = self.selected_key()
-        if not key:
-            return
-        if key == "repair":
-            if not self.results:
-                self.scan()
-            self.session.openWithCallback(self.repair_closed, E2DoctorQuickRepairScreen, self.results)
-        elif key == "history":
-            self.session.open(E2DoctorHistoryScreen)
-        elif key == "py3":
-            self["change"].setText("Trwa skanowanie zgodności wtyczek z Pythonem 3...")
-            try:
-                report = python3_compatibility_report()
-                self.session.open(E2DoctorTextScreen, "Zgodność z Pythonem 3", report, "Analiza bez modyfikowania plików")
-            except Exception as error:
-                self.session.open(MessageBox, "Skan zgodności nie powiódł się:\n%s" % error, MessageBox.TYPE_ERROR)
-            finally:
-                self["change"].setText(current_change_summary(self.results) if self.results else "Gotowy")
-        elif key == "ipk":
-            self.session.open(E2DoctorIPKBrowser)
-        elif key == "tools":
-            self.open_tools()
-        else:
-            if not self.results:
-                self.scan()
-            selected = module_results(self.results, key)
-            if not selected:
-                self.session.open(MessageBox, "Brak wyników dla wybranego modułu.", MessageBox.TYPE_INFO, timeout=5)
-                return
-            title = next((item[2] for item in DASHBOARD_MODULES if item[0] == key), "Wyniki diagnostyki")
-            self.session.openWithCallback(self.results_closed, E2DoctorResultsScreen, title, selected)
-
-    def repair_closed(self, changed=False):
-        if changed:
-            self.scan()
-
-    def results_closed(self, changed=False):
-        if changed:
-            self.scan()
-
-    def save_report(self):
-        if not self.results:
-            self.scan()
-        if not self.results:
-            return
-        try:
-            path = make_report(self.results)
-            self.session.open(MessageBox, "Raport zapisano w:\n%s" % path, MessageBox.TYPE_INFO, timeout=9)
-        except Exception as error:
-            self.session.open(MessageBox, "Nie udało się utworzyć raportu:\n%s" % error, MessageBox.TYPE_ERROR)
-
-    def open_tools(self):
-        self.session.openWithCallback(self.tools_closed, E2DoctorTools)
-
-    def tools_closed(self, changed=False):
-        if changed:
-            self.scan()
-
-    def open_settings(self):
-        self.session.openWithCallback(self.settings_closed, E2DoctorSettingsScreen)
-
-    def settings_closed(self, changed=False):
-        if changed:
-            self.settings = load_e2doctor_settings()
-
-
 # -----------------------------------------------------------------------------
 # E2 Doctor 2.1 - bezpieczna aktualizacja z GitHub
 # Repozytorium: https://github.com/OliOli2013/E2-Doctor-Plugin
 # -----------------------------------------------------------------------------
 
-import ssl
 import shlex
-
-try:
-    from urllib.request import Request, urlopen
-    from urllib.parse import urlparse
-except Exception:
-    Request = None
-    urlopen = None
-    urlparse = None
 
 try:
     from enigma import eConsoleAppContainer
@@ -3354,13 +2416,6 @@ except Exception:
     eConsoleAppContainer = None
 
 UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/update.json"
-UPDATE_ALLOWED_HOSTS = ("raw.githubusercontent.com", "github.com", "objects.githubusercontent.com")
-UPDATE_TEMP_IPK = "/tmp/e2doctor-github-update.ipk"
-
-try:
-    PLUGIN_BUILD
-except NameError:
-    PLUGIN_BUILD = "20260910-2"
 
 
 def _version_parts(value):
@@ -3385,25 +2440,12 @@ def _validate_update_url(value):
 def fetch_update_manifest(timeout=10):
     with tempfile.TemporaryDirectory(prefix="e2doctor-manifest-") as directory:
         path = os.path.join(directory, "update.json")
-        code, output, error = run_command([sys.executable, os.path.join(PLUGIN_PATH, "runtime.py"), "download", UPDATE_MANIFEST_URL, path, "131072"], timeout=20)
+        code, output, error = run_command([runtime.python_command(), os.path.join(PLUGIN_PATH, "runtime.py"), "download", UPDATE_MANIFEST_URL, path, "131072"], timeout=20)
         if code:
             raise RuntimeError(error or output or "Manifest download failed")
         with open(path, "r", encoding="utf-8") as handle:
             manifest = json.load(handle)
-    if not isinstance(manifest, dict):
-        raise ValueError("Invalid manifest")
-    for field in ("version", "build", "download_url", "sha256"):
-        if not isinstance(manifest.get(field), str) or not manifest[field].strip():
-            raise ValueError("Invalid manifest field: " + field)
-    if not re.match(r"^\d+(?:\.\d+)*(?:-r?\d+)?$", manifest["version"]):
-        raise ValueError("Invalid update version")
-    if not runtime.valid_url(manifest["download_url"]):
-        raise ValueError("Invalid download URL")
-    if not re.match(r"^[0-9a-fA-F]{64}$", manifest["sha256"]):
-        raise ValueError("Invalid SHA-256")
-    if int(manifest.get("min_python", 3)) > sys.version_info[0]:
-        raise ValueError("Unsupported Python version")
-    return manifest
+    return runtime.select_package(manifest, runtime.package_kind())
 
 
 def update_screen_skin_21():
@@ -3471,7 +2513,7 @@ class E2DoctorUpdateScreen(Screen):
         from .dashboard import Worker
         self.update_worker = Worker(self)
         self.temp_dir = tempfile.mkdtemp(prefix="e2doctor-update-")
-        self.temp_ipk = os.path.join(self.temp_dir, "update.ipk")
+        self.temp_ipk = os.path.join(self.temp_dir, "update." + (runtime.package_kind() or "ipk"))
         self.onClose.append(lambda: shutil.rmtree(self.temp_dir, ignore_errors=True))
         self.manifest = None
         self.update_available = False
@@ -3482,7 +2524,7 @@ class E2DoctorUpdateScreen(Screen):
         for name in ("header_bg", "accent", "left_bg", "right_bg", "footer_bg"):
             self[name] = Label("")
         self["title"] = Label("Aktualizacja E2 Doctor z GitHub")
-        self["subtitle"] = Label("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK")
+        self["subtitle"] = Label("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK / DEB")
         self["source"] = Label("Źródło: github.com/OliOli2013/E2-Doctor-Plugin")
         self["local_title"] = Label("ZAINSTALOWANA WERSJA")
         self["local_version"] = Label(PLUGIN_VERSION)
@@ -3562,7 +2604,7 @@ class E2DoctorUpdateScreen(Screen):
             "Paczka zostanie zweryfikowana sumą SHA-256 przed instalacją. "
             "Ustawienia i historia E2 Doctor pozostaną zachowane."
         ) % (version, build)
-        self.session.openWithCallback(self._download_confirmed, MessageBox, text, MessageBox.TYPE_YESNO)
+        self.session.openWithCallback(self._download_confirmed, MessageBox, text, MessageBox.TYPE_YESNO, default=False)
 
     def _download_confirmed(self, answer):
         if not answer:
@@ -3599,7 +2641,7 @@ class E2DoctorUpdateScreen(Screen):
         manifest = dict(self.manifest)
         self.install_manifest = manifest
         def download():
-            command = [sys.executable, os.path.join(PLUGIN_PATH, "runtime.py"), "download", manifest["download_url"], self.temp_ipk]
+            command = [runtime.python_command(), os.path.join(PLUGIN_PATH, "runtime.py"), "download", manifest["download_url"], self.temp_ipk]
             code, out, err = run_command(command, timeout=60)
             if code:
                 raise RuntimeError(err or out or "Download failed")
@@ -3615,46 +2657,7 @@ class E2DoctorUpdateScreen(Screen):
             return
         # Keep busy while confirmation is open; manifest cannot change underneath it.
         self.session.openWithCallback(self._install_confirmed, MessageBox,
-            L("Paczka i SHA-256 są poprawne. Zainstalować aktualizację?", "Package and SHA-256 verified. Install the update?"), MessageBox.TYPE_YESNO)
-
-    def _download_finished(self, return_code):
-        self.busy = False
-        if int(return_code) != 0 or not os.path.isfile(self.temp_ipk):
-            output = "".join(self.console_output).strip()
-            self._set_status("BŁĄD POBIERANIA", "Nie udało się pobrać paczki.\nKod: %s\n%s" % (return_code, output[-1500:]))
-            self["key_green"].setText("Spróbuj ponownie")
-            return
-        try:
-            with open(self.temp_ipk, "rb") as handle:
-                header = handle.read(8)
-                handle.seek(0)
-                digest = hashlib.sha256()
-                while True:
-                    block = handle.read(1024 * 1024)
-                    if not block:
-                        break
-                    digest.update(block)
-            if header != b"!<arch>\n":
-                raise RuntimeError("Pobrany plik nie jest prawidłową paczką IPK.")
-            expected = str(self.manifest.get("sha256", "")).lower()
-            actual = digest.hexdigest().lower()
-            if actual != expected:
-                raise RuntimeError("Suma SHA-256 jest niezgodna.\nOczekiwana: %s\nPobrana: %s" % (expected, actual))
-        except Exception as error:
-            try:
-                os.unlink(self.temp_ipk)
-            except Exception:
-                pass
-            self._set_status("AKTUALIZACJA ODRZUCONA", str(error))
-            self["key_green"].setText("Sprawdź ponownie")
-            return
-        self._set_status("PACZKA ZWERYFIKOWANA", "Paczka została pobrana i poprawnie zweryfikowana sumą SHA-256.")
-        self.session.openWithCallback(
-            self._install_confirmed,
-            MessageBox,
-            "Paczka jest poprawna. Zainstalować aktualizację teraz?\n\nPo instalacji należy uruchomić ponownie GUI Enigma2.",
-            MessageBox.TYPE_YESNO,
-        )
+            L("Paczka i SHA-256 są poprawne. Zainstalować aktualizację?", "Package and SHA-256 verified. Install the update?"), MessageBox.TYPE_YESNO, default=False)
 
     def _install_confirmed(self, answer):
         self.busy = False
@@ -3666,15 +2669,17 @@ class E2DoctorUpdateScreen(Screen):
     def start_install(self):
         self.busy = True
         self["key_green"].setText("Instalowanie...")
-        self._set_status("INSTALOWANIE AKTUALIZACJI", "OPKG instaluje zweryfikowaną paczkę. Nie wyłączaj dekodera.")
+        self._set_status("INSTALOWANIE AKTUALIZACJI", L("Trwa instalacja. Nie wyłączaj odbiornika.", "Installing. Do not turn off the receiver."))
         try:
             runtime.verify_ipk(self.temp_ipk, self.install_manifest)
-            if process_running("opkg") or process_running("opkg-cl"):
-                raise RuntimeError(L("OPKG jest zajęty.", "OPKG is busy."))
+            kind = self.install_manifest["kind"]
+            processes = ("dpkg", "apt", "apt-get") if kind == "deb" else ("opkg", "opkg-cl")
+            if any(process_running(name) for name in processes):
+                raise RuntimeError(L("Menedżer pakietów jest zajęty.", "Package manager is busy."))
+            command = runtime.install_command(kind, self.temp_ipk)
             console = self._new_console(self._install_finished)
-            command = "opkg install --force-reinstall %s" % shlex.quote(self.temp_ipk)
-            if console.execute(command):
-                raise RuntimeError("Nie udało się uruchomić OPKG.")
+            if console.execute(" ".join(shlex.quote(x) for x in command)):
+                raise RuntimeError(L("Nie udało się uruchomić instalacji.", "Could not start package manager."))
         except Exception as error:
             self.busy = False
             self._set_status("BŁĄD INSTALACJI", str(error))
@@ -3703,13 +2708,13 @@ class E2DoctorUpdateScreen(Screen):
                 return_code = 1
                 output += "\n" + str(error)
         if int(return_code) != 0:
-            self._set_status("BŁĄD INSTALACJI", "OPKG zakończył pracę kodem %s.\n\n%s" % (return_code, output[-2500:]))
+            self._set_status("BŁĄD INSTALACJI", L("Instalator zwrócił kod %s.\n\n%s", "Installation returned code %s.\n\n%s") % (return_code, runtime.redact(output[-2500:])))
             self["key_green"].setText("Sprawdź ponownie")
             return
         self.update_available = False
         self.manifest = None
         self._set_status("AKTUALIZACJA ZAINSTALOWANA", "Nowa wersja E2 Doctor została zainstalowana poprawnie. Wykonaj restart GUI, aby wczytać nowe pliki.")
-        self["key_green"].setText("Gotowe")
+        self["key_green"].setText(L("Gotowe", "Done"))
         self.session.openWithCallback(
             self._restart_gui_answer,
             MessageBox,
@@ -3719,6 +2724,11 @@ class E2DoctorUpdateScreen(Screen):
 
     def _restart_gui_answer(self, answer):
         if not answer:
+            return
+        from .autofix import recording
+        if recording(self.session) is not False:
+            self.session.open(MessageBox, L("Sprawdź nagrywanie i timeshift. Zrestartuj GUI później.",
+                                            "Check recordings and timeshift. Restart the GUI later."), MessageBox.TYPE_INFO)
             return
         try:
             from Screens.Standby import TryQuitMainloop
@@ -3732,40 +2742,6 @@ if not any(entry[0] == "update" for entry in DASHBOARD_MODULES):
     insert_at = max(0, len(DASHBOARD_MODULES) - 1)
     DASHBOARD_MODULES.insert(insert_at, ("update", "UPD", "Aktualizacja z GitHub", "Sprawdź, pobierz i bezpiecznie zainstaluj najnowszą wersję"))
 
-_E2D_MODULE_BADGE_BEFORE_UPDATE = module_badge
-
-
-_E2D_DASHBOARD_INIT_BEFORE_UPDATE = E2DoctorDashboard.__init__
-_E2D_DASHBOARD_OPEN_BEFORE_UPDATE = E2DoctorDashboard.open_selected
-
-
-def _e2d_dashboard_init_with_update(self, session):
-    _E2D_DASHBOARD_INIT_BEFORE_UPDATE(self, session)
-    self["update_actions"] = ActionMap(["NumberActions"], {"0": self.open_update}, -1)
-    try:
-        self["footer"].setText("E2 Doctor %s  •  by %s  •  %s  •  0: aktualizacja  •  MENU: ustawienia" % (PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_EMAIL))
-    except Exception:
-        pass
-
-
-def _e2d_dashboard_open_update(self):
-    self.session.open(E2DoctorUpdateScreen)
-
-
-def _e2d_dashboard_open_selected_with_update(self):
-    if self.selected_key() == "update":
-        self.open_update()
-        return
-    return _E2D_DASHBOARD_OPEN_BEFORE_UPDATE(self)
-
-
-E2DoctorDashboard.__init__ = _e2d_dashboard_init_with_update
-E2DoctorDashboard.open_update = _e2d_dashboard_open_update
-E2DoctorDashboard.open_selected = _e2d_dashboard_open_selected_with_update
-
-# -----------------------------------------------------------------------------
-# E2 Doctor 2.4.1 - dashboard premium cards
-# -----------------------------------------------------------------------------
 try:
     from Components.MultiContent import MultiContentEntryPixmapAlphaBlend
 except Exception:
@@ -3775,77 +2751,17 @@ try:
 except Exception:
     LoadPixmap = None
 
-MODULE_HINTS_22 = {
-    "repair": "Działania bezpieczne dopasowane do wykrytych problemów",
-    "problems": "Najważniejsze alerty wymagające uwagi użytkownika",
-    "system": "Flash, RAM, CPU, temperatura i stan pracy tunera",
-    "crashlogs": "Analiza crashlogów, wskazanie błędu i źródła problemu",
-    "network": "Adresacja, DNS, brama i połączenie HTTPS",
-    "channels": "Bukiety, lamedb, indeksy i brakujące odwołania",
-    "tuners": "Wykryte głowice, konfiguracja i bieżący LOCK",
-    "storage": "Nośniki, miejsce, montowanie i bezpieczeństwo zapisu",
-    "packages": "Kontrola OPKG, zależności i niepełne instalacje",
-    "oscam": "Stan procesu, konfiguracja i szybki restart OSCam",
-    "media": "EPG, picony i podstawowa poprawność danych",
-    "history": "Porównanie skanów i wykrywanie zmian w systemie",
-    "py3": "Skan zgodności wtyczek z Pythonem 3",
-    "ipk": "Analiza paczek IPK przed instalacją",
-    "tools": "Narzędzia ręczne, raport i cofanie zmian",
-    "update": "Sprawdź nową wersję i wykonaj aktualizację z GitHub",
-}
-
-MODULE_ICON_FILES_22 = {key: os.path.join(PLUGIN_PATH, 'icons', '%s.png' % key) for key in MODULE_HINTS_22.keys()}
-MODULE_ICONS_22 = {}
-if LoadPixmap is not None:
-    for _key, _path in MODULE_ICON_FILES_22.items():
-        try:
-            if os.path.exists(_path):
-                MODULE_ICONS_22[_key] = LoadPixmap(cached=True, path=_path)
-        except Exception:
-            MODULE_ICONS_22[_key] = None
-
-
-def _badge_label_22(results, key):
-    if key == 'update':
-        return STATUS_INFO, 'AKTUALIZUJ'
-    if key == 'repair':
-        count = len(quick_repair_entries(results))
-        if not results:
-            return STATUS_INFO, 'SKAN'
-        if count:
-            return STATUS_WARN, '%d AKCJI' % count
-        return STATUS_OK, 'GOTOWE'
-    selected = module_results(results, key)
-    if key in ('history', 'py3', 'ipk', 'tools'):
-        return STATUS_INFO, 'OTWÓRZ'
-    if key == 'problems' and not selected and results:
-        return STATUS_OK, 'BRAK'
-    if not selected:
-        return STATUS_INFO, 'BRAK'
-    worst = max((item.get('status', STATUS_INFO) for item in selected), key=lambda value: STATUS_RANK.get(value, 0))
-    errors = len([item for item in selected if item.get('status') == STATUS_ERROR])
-    warnings = len([item for item in selected if item.get('status') == STATUS_WARN])
-    if errors:
-        return STATUS_ERROR, ('%d BŁĄD' % errors) if errors == 1 else ('%d BŁĘDY' % errors if errors <= 4 else '%d BŁĘDÓW' % errors)
-    if warnings:
-        return STATUS_WARN, ('%d OSTRZ.' % warnings)
-    return STATUS_OK, 'OK'
-
-
-module_badge = _badge_label_22
-
-
 def dashboard_skin_22():
     w, h, m = E2D_UI_W, E2D_UI_H, E2D_MARGIN
-    header_h = 220 if E2D_FHD else 176
+    header_h = 206 if E2D_FHD else 164
     summary_y = header_h + 12
-    summary_h = 92 if E2D_FHD else 70
+    summary_h = 86 if E2D_FHD else 66
     banner_y = summary_y + summary_h + 10
     banner_h = 54 if E2D_FHD else 44
     list_y = banner_y + banner_h + 12
     footer_h = 74 if E2D_FHD else 56
     footer_y = h - footer_h - 18
-    list_h = footer_y - list_y - 8
+    list_h = 4 * (90 if E2D_FHD else 71)
     logo_panel = 168 if E2D_FHD else 132
     logo = E2D_LOGO_SIZE
     logo_x = m + int((logo_panel - logo) / 2)
@@ -3907,15 +2823,15 @@ def dashboard_skin_22():
         "logo_panel": logo_panel, "logo_panel_y": int((header_h - logo_panel) / 2),
         "logo_line_y": int((header_h - logo_panel) / 2), "logo_x": logo_x, "logo_y": logo_y,
         "logo": logo, "logo_path": E2D_LOGO_PATH, "title_x": title_x, "title_w": title_w,
-        "badge_y": 24 if E2D_FHD else 17, "tiny": E2D_FONT_TINY,
+        "badge_y": 18 if E2D_FHD else 13, "tiny": E2D_FONT_TINY,
         "title_y": 53 if E2D_FHD else 39, "main_title": 52 if E2D_FHD else 41,
         "subtitle_y": 112 if E2D_FHD else 84, "body": E2D_FONT_BODY,
         "change_y": 158 if E2D_FHD else 122, "small": E2D_FONT_SMALL,
-        "score_x": score_x, "score_y": 24 if E2D_FHD else 18, "score_w": score_w,
+        "score_x": score_x, "score_y": 18 if E2D_FHD else 12, "score_w": score_w,
         "score_h": 176 if E2D_FHD else 140, "score_x2": score_x + 10, "score_w2": score_w - 20,
         "score_title_y": 38 if E2D_FHD else 28, "score_value_y": 72 if E2D_FHD else 54,
-        "score_font": 54 if E2D_FHD else 40, "score_grade_y": 132 if E2D_FHD else 103,
-        "score_bar_x": score_x + 24, "score_bar_y": 178 if E2D_FHD else 139, "score_bar_w": score_w - 48,
+        "score_font": 54 if E2D_FHD else 40, "score_grade_y": 132 if E2D_FHD else 100,
+        "score_bar_x": score_x + 24, "score_bar_y": 173 if E2D_FHD else 133, "score_bar_w": score_w - 48,
         "summary_y": summary_y, "summary_h": summary_h, "card_w": card_w,
         "card2_x": m + card_w + gap, "card3_x": m + 2 * (card_w + gap), "card4_x": m + 3 * (card_w + gap),
         "count_y": summary_y + (12 if E2D_FHD else 7), "label_y": summary_y + (54 if E2D_FHD else 40),
@@ -3928,11 +2844,8 @@ def dashboard_skin_22():
     }
 
 
-# aktywacja stylu 2.2 bez naruszania logiki ekranu
-E2DoctorDashboard.skin = dashboard_skin_22()
-
 # -----------------------------------------------------------------------------
-# E2 Doctor 2.4.1 - język systemu (PL/EN) i poprawione skalowanie ikon
+# E2 Doctor 3.0.0 - język systemu (PL/EN) i poprawione skalowanie ikon
 # -----------------------------------------------------------------------------
 DEFAULT_SETTINGS["language"] = "auto"
 
@@ -3976,8 +2889,17 @@ def current_language_code(settings=None):
     return _system_language_code()
 
 
+# Resolve receiver language on the GUI thread only. Avoid reading settings for every list cell.
+_active_language = current_language_code()
+
+
+def refresh_language(settings=None):
+    global _active_language
+    _active_language = current_language_code(settings)
+
+
 def is_english():
-    return current_language_code() == "en"
+    return _active_language == "en"
 
 
 def L(pl_text, en_text):
@@ -4274,13 +3196,14 @@ def make_report(results):
 
 
 _ACTION_EN_23 = {
+    "rebuild_cache": ("Rebuild Python 3 caches", "Recompile only caches with invalid headers.", "Rebuild cache"),
     "safe_flash_cleanup": ("Safely clean flash", "Remove only crashlogs older than 24 hours. Enigma2 settings and data remain unchanged.", "Clean flash"),
     "find_large_files": ("Show largest files", "Find the files using the most space without deleting them.", "Large files"),
     "safe_ram_refresh": ("Safely refresh RAM", "Write pending data and release only kernel cache. Processes and configuration are not stopped.", "Refresh RAM"),
     "show_processes": ("Show RAM-consuming processes", "Check which processes use the most memory. Nothing will be terminated.", "RAM processes"),
     "repair_bouquet_refs": ("Repair bouquet references", "Back up the index files and remove only entries pointing to missing bouquets.", "Repair bouquets"),
     "reload_bouquets": ("Reload channel list", "Refresh channel lists without deleting bouquets, tuner settings or other configuration.", "Reload list"),
-    "remove_opkg_lock": ("Check OPKG lock", "Remove the lock only when the package manager is not running.", "Remove lock"),
+    "remove_opkg_lock": ("Check OPKG lock", "Test the lock without deleting any files.", "Check lock"),
     "restart_oscam": ("Restart OSCam", "Find the correct system script and safely restart the service.", "Restart OSCam"),
     "sync_time": ("Synchronise date and time", "Start the time-synchronisation mechanism available in the image.", "Synchronise time"),
     "network_test": ("Run extended network test", "Check the interface, IP address, gateway, DNS and HTTPS without changing configuration.", "Network test"),
@@ -4310,7 +3233,7 @@ def action_button_label(action_name):
     labels = {
         "safe_flash_cleanup": "Oczyść flash", "find_large_files": "Duże pliki", "safe_ram_refresh": "Odśwież RAM",
         "show_processes": "Procesy RAM", "repair_bouquet_refs": "Napraw bukiety", "reload_bouquets": "Przeładuj listę",
-        "remove_opkg_lock": "Usuń blokadę", "restart_oscam": "Restart OSCam", "sync_time": "Synchronizuj czas",
+        "remove_opkg_lock": "Sprawdź blokadę", "restart_oscam": "Restart OSCam", "sync_time": "Synchronizuj czas",
         "network_test": "Test sieci", "disable_suspect_plugin": "Wyłącz wtyczkę", "cleanup_crashlogs": "Usuń stare logi",
         "emergency_report": "Raport awaryjny", "storage_diagnostic": "Diagnostyka", "restart_gui": "Restart GUI",
     }
@@ -4322,31 +3245,28 @@ def _request_action_23(self, action_name, item=None, on_done=None):
     self._e2d_pending_action = action_name
     self._e2d_pending_item = item or {}
     self._e2d_pending_done = on_done
-    if action_name == "safe_flash_cleanup":
-        preview, entries, total = safe_flash_cleanup_preview()
-        self._e2d_flash_entries = entries
-        if not entries:
-            self.session.open(E2DoctorTextScreen, L("Bezpieczne czyszczenie flash", "Safe flash cleanup"), preview, L("Brak plików do usunięcia", "No files to remove"))
-            return
-        text = L(
-            "E2 Doctor znalazł %d bezpiecznych plików o łącznym rozmiarze %s.\n\nUsunięte zostaną wyłącznie crashlogi starsze niż 24 godziny. Ustawienia, listy kanałów, wtyczki, EPG i picony pozostaną bez zmian.\n\nKontynuować?",
-            "E2 Doctor found %d safe files with a total size of %s.\n\nOnly crashlogs older than 24 hours will be removed. Settings, channel lists, plug-ins, EPG and picons will remain unchanged.\n\nContinue?"
-        ) % (len(entries), format_bytes(total))
-        self.session.openWithCallback(self._confirmed_action, MessageBox, text, MessageBox.TYPE_YESNO)
+    plans = {"repair_bouquet_refs": "bouquets", "rebuild_cache": "cache",
+             "safe_flash_cleanup": "logs", "cleanup_crashlogs": "logs"}
+    if action_name in plans:
+        from .autofix import RepairPlan
+
+        def done(changed=False, report=""):
+            if changed:
+                self.session.openWithCallback(lambda *args: self._finish_action(True), E2DoctorTextScreen,
+                                              L("Wynik naprawy", "Repair results"), report)
+        self.session.openWithCallback(done, RepairPlan, (plans[action_name],))
         return
     confirmations = {
         "safe_ram_refresh": L("Bezpiecznie odświeżyć pamięć podręczną RAM?\n\nProcesy nie zostaną zakończone, a ustawienia nie zostaną zmienione.", "Safely refresh the RAM cache?\n\nProcesses will not be terminated and settings will not be changed."),
-        "repair_bouquet_refs": L("Naprawić brakujące odwołania do bukietów?\n\nPrzed zmianą E2 Doctor utworzy kopię plików indeksu w /etc/enigma2.", "Repair missing bouquet references?\n\nE2 Doctor will back up the index files in /etc/enigma2 before making changes."),
-        "remove_opkg_lock": L("Usunąć nieaktywną blokadę OPKG?", "Remove the inactive OPKG lock?"),
+        "remove_opkg_lock": L("Sprawdzić stan blokady OPKG?", "Check OPKG lock status?"),
         "restart_oscam": L("Uruchomić ponownie OSCam?", "Restart OSCam?"),
         "sync_time": L("Spróbować zsynchronizować datę i czas systemowy?", "Try to synchronise the system date and time?"),
         "disable_suspect_plugin": L("Tymczasowo wyłączyć podejrzaną wtyczkę %s?\n\nKatalog zostanie przeniesiony poza katalogi skanowane przez Enigma2. Operację można cofnąć w Narzędziach E2 Doctor.", "Temporarily disable the suspected plug-in %s?\n\nIts directory will only be renamed. The operation can be reverted in E2 Doctor Tools.") % (item or {}).get("context", {}).get("plugin", ""),
-        "cleanup_crashlogs": L("Usunąć stare crashlogi i pozostawić trzy najnowsze?", "Remove old crashlogs and keep the three newest?"),
         "reload_bouquets": L("Przeładować listę kanałów bez usuwania ustawień i bukietów?", "Reload the channel list without removing settings or bouquets?"),
         "restart_gui": L("Uruchomić ponownie GUI Enigma2?\n\nPrzed wykonaniem zakończ trwające nagrania i ważne operacje.", "Restart the Enigma2 GUI?\n\nFinish active recordings and important operations first."),
     }
     if action_name in confirmations:
-        self.session.openWithCallback(self._confirmed_action, MessageBox, confirmations[action_name], MessageBox.TYPE_YESNO)
+        self.session.openWithCallback(self._confirmed_action, MessageBox, confirmations[action_name], MessageBox.TYPE_YESNO, default=False)
     else:
         self._execute_pending_action()
 
@@ -4358,7 +3278,7 @@ _old_open_action_text_23 = E2DoctorActionMixin._open_action_text
 def _show_action_message_23(self, message, changed=False, error=False):
     return _old_show_action_message_23(self, translate_text(message), changed, error)
 
-def _open_action_text_23(self, title, text, status="E2 Doctor 2.4.1"):
+def _open_action_text_23(self, title, text, status="E2 Doctor " + PLUGIN_VERSION):
     return _old_open_action_text_23(self, translate_text(title), translate_text(text), translate_text(status))
 
 E2DoctorActionMixin._show_action_message = _show_action_message_23
@@ -4366,6 +3286,8 @@ E2DoctorActionMixin._open_action_text = _open_action_text_23
 
 
 MODULE_TEXT_23 = {
+    "live": ("Wykresy i pomiary", "Live charts", "CPU, RAM, temperatura, flash, sieć, sygnał DVB i historia", "CPU, RAM, temperature, flash, network, DVB signal and history"),
+    "auto": ("Automatyczna naprawa", "Automatic repair", "Sprawdź plan, wybierz naprawy i porównaj wyniki", "Preview repairs, select tasks and compare results"),
     "repair": ("Centrum szybkiej naprawy", "Quick Repair Centre", "Działania bezpieczne dopasowane do wykrytych problemów", "Safe actions matched to detected problems"),
     "problems": ("Najważniejsze problemy", "Priority problems", "Najważniejsze alerty wymagające uwagi użytkownika", "The most important alerts requiring attention"),
     "system": ("System i wydajność", "System and performance", "Flash, RAM, CPU, temperatura i stan pracy tunera", "Flash, RAM, CPU, temperature and receiver health"),
@@ -4374,12 +3296,12 @@ MODULE_TEXT_23 = {
     "channels": ("Listy kanałów", "Channel lists", "Bukiety, lamedb, indeksy i brakujące odwołania", "Bouquets, lamedb, indexes and missing references"),
     "tuners": ("Głowice i sygnał", "Tuners and signal", "Wykryte głowice, konfiguracja i bieżący LOCK", "Detected tuners, configuration and current LOCK"),
     "storage": ("Nośniki i systemy plików", "Storage and filesystems", "Nośniki, miejsce, montowanie i bezpieczeństwo zapisu", "Devices, free space, mounts and write safety"),
-    "packages": ("Pakiety OPKG", "OPKG packages", "Kontrola OPKG, zależności i niepełne instalacje", "OPKG status, dependencies and incomplete installations"),
+    "packages": ("Pakiety systemowe", "System packages", "OPKG lub dpkg i niepełne instalacje", "OPKG or dpkg and incomplete installations"),
     "oscam": ("OSCam", "OSCam", "Stan procesu, konfiguracja i szybki restart OSCam", "Process state, configuration and quick restart"),
     "media": ("EPG i picony", "EPG and picons", "EPG, picony i podstawowa poprawność danych", "EPG, picons and basic data integrity"),
     "history": ("Historia stanu dekodera", "Receiver health history", "Porównanie skanów i wykrywanie zmian w systemie", "Scan comparison and system-change detection"),
     "py3": ("Zgodność wtyczek z Python 3", "Python 3 compatibility", "Skan zgodności wtyczek z Pythonem 3", "Plug-in compatibility scan for Python 3"),
-    "ipk": ("E2 Safe Installer", "E2 Safe Installer", "Analiza paczek IPK przed instalacją", "Analyse IPK packages before installation"),
+    "ipk": ("E2 Safe Installer", "E2 Safe Installer", "Analiza IPK i DEB przed instalacją", "Analyse IPK and DEB packages before installation"),
     "tools": ("Bezpieczne narzędzia", "Safe tools", "Narzędzia ręczne, raport i cofanie zmian", "Manual tools, reports and rollback"),
     "update": ("Aktualizacja z GitHub", "GitHub update", "Sprawdź nową wersję i wykonaj aktualizację z GitHub", "Check for a new version and update from GitHub"),
 }
@@ -4396,6 +3318,10 @@ def module_hint_23(key):
 
 
 def module_badge(results, key):
+    if key == "live":
+        return STATUS_INFO, L("NA ŻYWO", "LIVE")
+    if key == "auto":
+        return STATUS_INFO, L("PLAN", "PREVIEW")
     if key == "update":
         return STATUS_INFO, L("AKTUALIZUJ", "UPDATE")
     if key == "repair":
@@ -4420,14 +3346,18 @@ def module_badge(results, key):
         return STATUS_ERROR, ("%d BŁĄD" % errors) if errors == 1 else ("%d BŁĘDY" % errors if errors <= 4 else "%d BŁĘDÓW" % errors)
     if warnings:
         return STATUS_WARN, L("%d OSTRZ.", "%d WARN.") % warnings
+    if all(item.get("status") == STATUS_INFO for item in selected):
+        return STATUS_INFO, "INFO"
     return STATUS_OK, "OK"
 
 
 def module_subtitle(results, key, default=""):
+    if not results:
+        return module_hint_23(key)
     if key == "repair":
         count = len(quick_repair_entries(results))
         if count:
-            return L("Dostępne bezpieczne działania: %d", "%d safe actions available") % count
+            return L("Dostępne narzędzia i instrukcje  %d", "Available tools and actions  %d") % count
         return L("Brak wymaganych działań", "No actions required")
     selected = module_results(results, key)
     problematic = [item for item in selected if item.get("status") in (STATUS_ERROR, STATUS_WARN)]
@@ -4439,14 +3369,13 @@ def module_subtitle(results, key, default=""):
 
 def dashboard_recommendation(results):
     if not results:
-        return L("GOTOWY: uruchom pełny skan, aby E2 Doctor przygotował zalecenia i bezpieczne działania.", "READY: run a full scan so E2 Doctor can prepare recommendations and safe actions.")
+        return L("Uruchom skan czerwonym przyciskiem. Wykresy możesz otworzyć w dowolnej chwili.", "Press red to scan. Live charts are available at any time.")
     problems = [item for item in results if item.get("status") in (STATUS_ERROR, STATUS_WARN)]
     problems.sort(key=lambda item: STATUS_RANK.get(item.get("status"), 0), reverse=True)
     if problems:
         item = translated_item(problems[0])
-        count = len(quick_repair_entries(results))
-        return L("PRIORYTET: %s — %s | Centrum naprawy: %d działań", "PRIORITY: %s — %s | Repair centre: %d actions") % (item.get("title", ""), item.get("summary", ""), count)
-    return L("SYSTEM W DOBREJ KONDYCJI: nie wykryto błędów ani ostrzeżeń wymagających działania.", "SYSTEM HEALTHY: no errors or warnings requiring action were detected.")
+        return L("Sprawdź  •  %s   —   %s", "Check  •  %s   —   %s") % (item.get("title", ""), item.get("summary", ""))
+    return L("W zakończonych testach nie wykryto błędów ani ostrzeżeń.", "Completed checks found no warnings or errors.")
 
 
 def compare_snapshots(current, previous):
@@ -4494,7 +3423,8 @@ MODULE_ICONS_23 = {}
 if LoadPixmap is not None:
     _icon_set = "fhd" if E2D_FHD else "hd"
     for _key in MODULE_TEXT_23.keys():
-        _path = os.path.join(PLUGIN_PATH, "icons", _icon_set, "%s.png" % _key)
+        _icon = {"live": "history", "auto": "repair", "repair": "tools"}.get(_key, _key)
+        _path = os.path.join(PLUGIN_PATH, "icons", _icon_set, "%s.png" % _icon)
         try:
             MODULE_ICONS_23[_key] = LoadPixmap(cached=True, path=_path) if os.path.exists(_path) else None
         except Exception:
@@ -4509,12 +3439,12 @@ class E2DoctorDashboardList(MenuList):
         self.l.setFont(2, gFont("Regular", E2D_FONT_SMALL))
         self.l.setFont(3, gFont("Regular", E2D_FONT_TINY))
         self.l.setFont(4, gFont("Regular", 20 if E2D_FHD else 15))
-        self.l.setItemHeight(92 if E2D_FHD else 72)
+        self.l.setItemHeight(90 if E2D_FHD else 71)
         self.l.setBuildFunc(self.build_entry)
 
     def build_entry(self, key, code, title, subtitle, status, badge):
         status_color = STATUS_COLORS.get(status, 0x008A9AA5)
-        item_h = 92 if E2D_FHD else 72
+        item_h = 90 if E2D_FHD else 71
         content_w = E2D_LIST_W
         icon_size = 54 if E2D_FHD else 42
         icon_box = 84 if E2D_FHD else 66
@@ -4548,11 +3478,10 @@ class E2DoctorDashboardList(MenuList):
 
 
 # Main dashboard language-aware methods.
-_old_dashboard_init_23 = E2DoctorDashboard.__init__
-
-def _apply_dashboard_language_23(self):
+def apply_dashboard_language(self):
     self.settings = load_e2doctor_settings()
-    self["brand_badge"].setText(L("INTELIGENTNA DIAGNOSTYKA  •  BEZPIECZNA NAPRAWA  •  STAŁA OPIEKA", "SMART DIAGNOSTICS  •  SAFE REPAIR  •  LIVE CARE"))
+    refresh_language(self.settings)
+    self["brand_badge"].setText(L("DIAGNOSTYKA  •  NAPRAWA  •  MONITORING", "DIAGNOSTICS  •  REPAIR  •  MONITORING"))
     self["subtitle"].setText(L("Centrum diagnostyki i bezpiecznej naprawy Enigma2", "Enigma2 diagnostics and safe repair centre"))
     self["score_title"].setText(L("KONDYCJA TUNERA", "RECEIVER HEALTH"))
     self["ok_label"].setText(L("POPRAWNE", "PASSED"))
@@ -4564,9 +3493,9 @@ def _apply_dashboard_language_23(self):
     self["key_yellow"].setText(L("Raport", "Report"))
     self["key_blue"].setText(L("Wyjście", "Exit"))
     self["footer"].setText(L(
-        "E2 Doctor %s  •  by %s  •  %s  •  0: aktualizacja  •  MENU: ustawienia",
-        "E2 Doctor %s  •  by %s  •  %s  •  0: update  •  MENU: settings"
-    ) % (PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_EMAIL))
+        "Paweł Pawełek     •     1   Wykresy     •     2   Naprawa     •     0   Aktualizacja     •     MENU   Ustawienia",
+        "Paweł Pawełek     •     1   Charts     •     2   Repair     •     0   Update     •     MENU   Settings"
+    ))
     if not self.results:
         self["score_grade"].setText(L("BRAK SKANU", "NOT SCANNED"))
         self["change"].setText(L("Gotowy do pełnej kontroli tunera", "Ready for a full receiver check"))
@@ -4576,12 +3505,7 @@ def _apply_dashboard_language_23(self):
     self.refresh_dashboard()
 
 
-def _dashboard_init_23(self, session):
-    _old_dashboard_init_23(self, session)
-    _apply_dashboard_language_23(self)
-
-
-def _dashboard_refresh_23(self):
+def refresh_modules(self):
     rows = []
     for key, code, _title, _default_subtitle in DASHBOARD_MODULES:
         status, badge = module_badge(self.results, key)
@@ -4589,7 +3513,7 @@ def _dashboard_refresh_23(self):
     self["dashboard"].setList(rows)
 
 
-def _dashboard_update_summary_23(self, change_text=None):
+def update_scan_summary(self, change_text=None):
     counts = result_counts(self.results)
     score = calculate_health_score(self.results)
     self["score_value"].setText("%d/100" % score)
@@ -4603,103 +3527,9 @@ def _dashboard_update_summary_23(self, change_text=None):
     self["recommendation"].setText(dashboard_recommendation(self.results))
 
 
-def _dashboard_scan_23(self):
-    self["change"].setText(L("Trwa pełna diagnostyka systemu...", "Running full system diagnostics..."))
-    self["recommendation"].setText(L("ANALIZA: sprawdzanie systemu, sieci, list, głowic, nośników, OPKG i crashlogów...", "ANALYSIS: checking system, network, channel lists, tuners, storage, OPKG and crashlogs..."))
-    try:
-        previous_history = load_history()
-        self.results = run_all_checks(self.session)
-        current = compact_snapshot(self.results)
-        previous = previous_history[0] if previous_history else None
-        change_text = compare_snapshots(current, previous)
-        save_history_snapshot(self.results)
-        self.update_summary(change_text)
-        self.refresh_dashboard()
-    except Exception as error:
-        self["change"].setText(L("Błąd diagnostyki: %s", "Diagnostic error: %s") % error)
-        self["recommendation"].setText(L("Diagnostyka nie została ukończona. Otwórz raport błędu.", "Diagnostics did not complete. Open the error report."))
-        self.session.open(MessageBox, L("Diagnostyka nie powiodła się:\n%s\n\n%s", "Diagnostics failed:\n%s\n\n%s") % (error, traceback.format_exc()), MessageBox.TYPE_ERROR)
-
-
-def _dashboard_first_show_23(self):
-    if self._scan_started:
-        return
-    self._scan_started = True
-    self.settings = load_e2doctor_settings()
-    _apply_dashboard_language_23(self)
-    if self.settings.get("auto_scan", True):
-        self.scan()
-    else:
-        self["change"].setText(L("Automatyczny skan jest wyłączony. Naciśnij czerwony przycisk.", "Automatic scanning is disabled. Press the red button."))
-
-
-def _dashboard_open_selected_23(self):
-    key = self.selected_key()
-    if not key:
-        return
-    if key == "update":
-        self.open_update()
-        return
-    if key == "repair":
-        if not self.results:
-            self.scan()
-        self.session.openWithCallback(self.repair_closed, E2DoctorQuickRepairScreen, self.results)
-    elif key == "history":
-        self.session.open(E2DoctorHistoryScreen)
-    elif key == "py3":
-        self["change"].setText(L("Trwa skanowanie zgodności wtyczek z Pythonem 3...", "Scanning plug-ins for Python 3 compatibility..."))
-        try:
-            report = python3_compatibility_report()
-            self.session.open(E2DoctorTextScreen, L("Zgodność z Pythonem 3", "Python 3 compatibility"), report, L("Analiza bez modyfikowania plików", "Analysis without modifying files"))
-        except Exception as error:
-            self.session.open(MessageBox, L("Skan zgodności nie powiódł się:\n%s", "Compatibility scan failed:\n%s") % error, MessageBox.TYPE_ERROR)
-        finally:
-            self["change"].setText(current_change_summary(self.results) if self.results else L("Gotowy", "Ready"))
-    elif key == "ipk":
-        self.session.open(E2DoctorIPKBrowser)
-    elif key == "tools":
-        self.open_tools()
-    else:
-        if not self.results:
-            self.scan()
-        selected = module_results(self.results, key)
-        if not selected:
-            self.session.open(MessageBox, L("Brak wyników dla wybranego modułu.", "No results are available for the selected module."), MessageBox.TYPE_INFO, timeout=5)
-            return
-        self.session.openWithCallback(self.results_closed, E2DoctorResultsScreen, module_title_23(key), selected)
-
-
-def _dashboard_save_report_23(self):
-    if not self.results:
-        self.scan()
-    if not self.results:
-        return
-    try:
-        path = make_report(self.results)
-        self.session.open(MessageBox, L("Raport zapisano w:\n%s", "Report saved to:\n%s") % path, MessageBox.TYPE_INFO, timeout=9)
-    except Exception as error:
-        self.session.open(MessageBox, L("Nie udało się utworzyć raportu:\n%s", "The report could not be created:\n%s") % error, MessageBox.TYPE_ERROR)
-
-
-def _dashboard_settings_closed_23(self, changed=False):
-    if changed:
-        self.settings = load_e2doctor_settings()
-        _apply_dashboard_language_23(self)
-
-
-E2DoctorDashboard.__init__ = _dashboard_init_23
-E2DoctorDashboard.refresh_dashboard = _dashboard_refresh_23
-E2DoctorDashboard.update_summary = _dashboard_update_summary_23
-E2DoctorDashboard.scan = _dashboard_scan_23
-E2DoctorDashboard.first_show = _dashboard_first_show_23
-E2DoctorDashboard.open_selected = _dashboard_open_selected_23
-E2DoctorDashboard.save_report = _dashboard_save_report_23
-E2DoctorDashboard.settings_closed = _dashboard_settings_closed_23
-
-
 class E2DoctorTextScreen(Screen):
     skin = premium_text_skin("E2DoctorTextScreen")
-    def __init__(self, session, title, text, status="E2 Doctor 2.4.1"):
+    def __init__(self, session, title, text, status="E2 Doctor " + PLUGIN_VERSION):
         Screen.__init__(self, session)
         self["header_bg"] = Label("")
         self["accent"] = Label("")
@@ -4859,7 +3689,7 @@ class E2DoctorQuickRepairScreen(E2DoctorActionMixin, Screen):
         for name in ("header_bg", "accent", "footer_bg"):
             self[name] = Label("")
         self["title"] = Label(L("Centrum szybkiej naprawy", "Quick Repair Centre"))
-        self["status"] = Label(L("Dostępne działania: %d | Nic nie zostanie wykonane bez potwierdzenia", "Available actions: %d | Nothing will run without confirmation") % len(self.entries))
+        self["status"] = Label(L("Dostępne działania  %d   •   Zmiany wymagają potwierdzenia", "Available actions  %d   •   Changes require confirmation") % len(self.entries))
         rows = []
         for entry in self.entries:
             action = entry.get("action")
@@ -5064,7 +3894,7 @@ class E2DoctorIPKBrowser(Screen):
         self.paths = []
         for name in ("header_bg", "accent", "footer_bg"):
             self[name] = Label("")
-        self["title"] = Label(L("E2 Safe Installer — analiza IPK", "E2 Safe Installer — IPK analysis"))
+        self["title"] = Label(L("E2 Safe Installer — IPK / DEB", "E2 Safe Installer — IPK / DEB"))
         self["status"] = Label(L("Analiza bez instalowania i bez modyfikowania systemu", "Analysis without installation or system modification"))
         self["list"] = E2DoctorV2ResultList([])
         self["key_red"] = StaticText(L("Wróć", "Back"))
@@ -5081,7 +3911,7 @@ class E2DoctorIPKBrowser(Screen):
     def refresh(self):
         if self.worker.busy:
             return
-        self["status"].setText(L("Wyszukiwanie paczek IPK…", "Searching for IPK packages…"))
+        self["status"].setText(L("Szukam IPK i DEB…", "Searching for IPK and DEB…"))
         self.worker.start(find_ipk_files, self._paths_ready)
     def _paths_ready(self, paths, error):
         if error:
@@ -5096,7 +3926,7 @@ class E2DoctorIPKBrowser(Screen):
                 summary = os.path.dirname(path)
             rows.append((STATUS_INFO, os.path.basename(path), summary))
         if not rows:
-            rows.append((STATUS_INFO, L("Nie znaleziono paczek IPK", "No IPK packages found"), L("Skopiuj plik IPK do /tmp lub na nośnik w /media.", "Copy an IPK file to /tmp or a device mounted in /media.")))
+            rows.append((STATUS_INFO, L("Nie znaleziono IPK ani DEB", "No IPK or DEB files found"), L("Skopiuj IPK lub DEB do /tmp lub na nośnik w /media.", "Copy an IPK or DEB to /tmp or a device mounted in /media.")))
         self["list"].setList(rows)
         self["status"].setText(L("Znalezione paczki: %d | E2 Doctor nie instaluje wskazanego pliku", "Packages found: %d | E2 Doctor does not install the selected file") % len(self.paths))
     def analyze_selected(self):
@@ -5132,37 +3962,19 @@ class E2DoctorTools(_OldToolsScreen23):
 
 
 # Update screen: fixed labels and dynamic status translation.
-_old_update_init_23 = E2DoctorUpdateScreen.__init__
 _old_update_set_status_23 = E2DoctorUpdateScreen._set_status
-
-def _update_init_23(self, session):
-    _old_update_init_23(self, session)
-    self["title"].setText(L("Aktualizacja E2 Doctor z GitHub", "Update E2 Doctor from GitHub"))
-    self["subtitle"].setText(L("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK", "Safe version check, SHA-256 verification and IPK installation"))
-    self["source"].setText("github.com/OliOli2013/E2-Doctor-Plugin  |  build " + PLUGIN_BUILD)
-    self["local_title"].setText(L("ZAINSTALOWANA WERSJA", "INSTALLED VERSION"))
-    self["remote_title"].setText(L("WERSJA NA GITHUB", "GITHUB VERSION"))
-    self["status_title"].setText(L("STATUS AKTUALIZACJI", "UPDATE STATUS"))
-    self["notes_title"].setText(L("Informacje o wydaniu", "Release information"))
-    self["key_red"].setText(L("Wróć", "Back"))
-    self["key_green"].setText(L("Sprawdź", "Check"))
-    self["key_yellow"].setText(L("Sprawdź ponownie", "Check again"))
-    self["key_blue"].setText(L("Wyjście", "Exit"))
-    self["remote_version"].setText(L("sprawdzanie...", "checking..."))
-    self["status"].setText(translate_text(self["status"].getText()))
-    self["notes"].setText(translate_text(self["notes"].getText()))
 
 
 def _update_set_status_23(self, text, notes=None):
     return _old_update_set_status_23(self, translate_text(text), translate_text(notes) if notes is not None else None)
 
 
-E2DoctorUpdateScreen.__init__ = _update_init_23
 E2DoctorUpdateScreen._set_status = _update_set_status_23
 
 
 # Dynamic plug-in-menu description follows the active language.
 def Plugins(**kwargs):
+    refresh_language()
     description = L("Centrum diagnostyki i bezpiecznej naprawy Enigma2", "Enigma2 diagnostics and safe repair centre")
     descriptors = [
         PluginDescriptor(name="E2 Doctor", description=description, where=PluginDescriptor.WHERE_PLUGINMENU, icon="plugin.png", fnc=main),
@@ -5234,14 +4046,13 @@ def _translate_component_text_23(screen, name):
     except Exception:
         pass
 
+_old_update_init_guarded_23 = E2DoctorUpdateScreen.__init__
 
-# Replace the earlier updater initialiser with a guarded variant.
-_old_update_init_guarded_23 = _old_update_init_23
 
 def _update_init_guarded_23(self, session):
     _old_update_init_guarded_23(self, session)
     self["title"].setText(L("Aktualizacja E2 Doctor z GitHub", "Update E2 Doctor from GitHub"))
-    self["subtitle"].setText(L("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK", "Safe version check, SHA-256 verification and IPK installation"))
+    self["subtitle"].setText(L("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK / DEB", "Safe version check, SHA-256 verification and IPK / DEB installation"))
     self["source"].setText("github.com/OliOli2013/E2-Doctor-Plugin  |  build " + PLUGIN_BUILD)
     self["local_title"].setText(L("ZAINSTALOWANA WERSJA", "INSTALLED VERSION"))
     self["remote_title"].setText(L("WERSJA NA GITHUB", "GITHUB VERSION"))

@@ -26,16 +26,17 @@ for node in root:
         icon=Image.open(a['pixmap']).convert('RGBA').resize((w,h));layer.paste(icon,(0,0),icon)
     elif name=='dashboard':
         for i,row in enumerate(screen['dashboard'].list[:4]):
-            yy=i*72
+            icon_id={'live':'history', 'auto':'repair', 'repair':'tools'}.get(row[0], row[0])
+            yy=i*71
             if yy>=h:break
-            cell=Image.new('RGB',(w,72),'#08131A')
+            cell=Image.new('RGB',(w,71),'#08131A')
             for entry in screen['dashboard'].build_entry(*row)[1:]:
                 ex,ey=entry['pos'];ew,eh=entry['size'];part=cell.crop((ex,ey,ex+ew,ey+eh))
                 bg=entry.get('backcolor_sel' if i==0 else 'backcolor')
                 if bg is not None:part=Image.new('RGB',(ew,eh),col(bg))
                 if entry.get('text') and entry['text']!=row[1]:text(part,entry['text'],fonts[entry['font']],col(entry.get('color',0xffffff)))
                 cell.paste(part,(ex,ey))
-            icon=Image.open(p.PLUGIN_PATH+'/icons/hd/'+row[0]+'.png').convert('RGBA') if (Path(p.PLUGIN_PATH)/'icons/hd'/(row[0]+'.png')).exists() else None
+            icon=Image.open(p.PLUGIN_PATH+'/icons/hd/'+icon_id+'.png').convert('RGBA') if (Path(p.PLUGIN_PATH)/'icons/hd'/(icon_id+'.png')).exists() else None
             if icon:
                 icon=icon.resize((42,42));cell.paste(icon,(30,11),icon)
             layer.paste(cell,(0,yy))

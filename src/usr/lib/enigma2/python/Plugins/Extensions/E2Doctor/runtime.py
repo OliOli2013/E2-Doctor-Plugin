@@ -5,8 +5,8 @@ import json
 import os
 import re
 import signal
+import shutil
 import socket
-import ssl
 import stat
 import subprocess
 import sys
@@ -14,10 +14,64 @@ import tempfile
 import tarfile
 import io
 from urllib.parse import urlparse
-from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
+try:
+    import ssl
+    from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
+except ImportError:
+    ssl = None
+    HTTPRedirectHandler = object
 
 MAX_IPK = 32 * 1024 * 1024
 ALLOWED_HOSTS = {'raw.githubusercontent.com', 'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'}
+
+
+RELEASE_BASE = 'https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/'
+PACKAGE = 'enigma2-plugin-extensions-e2doctor'
+
+
+def python_command():
+    # In embedded Python sys.executable may name the receiver application.
+    interpreter = shutil.which('python3')
+    if not interpreter:
+        raise RuntimeError('Brak programu python3 / python3 executable missing')
+    return interpreter
+
+
+def package_kind():
+    if shutil.which('opkg'):
+        return 'ipk'
+    if shutil.which('dpkg'):
+        return 'deb'
+    return None
+
+
+def select_package(manifest, kind):
+    if kind not in ('ipk', 'deb'):
+        raise ValueError('Brak OPKG lub dpkg / No supported package manager')
+    if not isinstance(manifest, dict):
+        raise ValueError('Invalid manifest')
+    if sys.version_info[:2] < (int(manifest.get('min_python', 3)), int(manifest.get('min_python_minor', 5))):
+        raise ValueError('Unsupported Python version')
+    selected = dict(manifest)
+    if kind == 'deb':
+        selected['download_url'] = manifest.get('deb_url')
+        selected['sha256'] = manifest.get('deb_sha256')
+    for key in ('version', 'build', 'download_url', 'sha256'):
+        if not isinstance(selected.get(key), str) or not selected[key].strip():
+            raise ValueError('Missing field for %s: %s' % (kind, key))
+    if not re.fullmatch(r'\d+(?:\.\d+)*(?:-r?\d+)?', selected['version']):
+        raise ValueError('Invalid update version')
+    expected = RELEASE_BASE + PACKAGE + '_' + selected['version'] + '_all.' + kind
+    if selected['download_url'] != expected or not re.fullmatch(r'[0-9a-fA-F]{64}', selected['sha256']):
+        raise ValueError('Invalid package URL or SHA-256')
+    selected['kind'] = kind
+    return selected
+
+
+def install_command(kind, path):
+    if kind != package_kind() or not path.endswith('.' + kind):
+        raise ValueError('Package manager mismatch')
+    return ['dpkg', '-i', path] if kind == 'deb' else ['opkg', 'install', path]
 
 
 def atomic_write(path, text):
@@ -156,10 +210,12 @@ class SafeRedirect(HTTPRedirectHandler):
 
 
 def download(url, path, limit=MAX_IPK):
+    if ssl is None:
+        raise RuntimeError('HTTPS support unavailable')
     if not valid_url(url):
         raise ValueError('Invalid update URL')
     opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), SafeRedirect())
-    req = Request(url, headers={'User-Agent': 'E2Doctor/2.4.1', 'Cache-Control': 'no-cache'})
+    req = Request(url, headers={'User-Agent': 'E2Doctor/3.0.0', 'Cache-Control': 'no-cache'})
     with opener.open(req, timeout=15) as response, open(path, 'wb') as output:
         total = 0
         while True:
@@ -199,7 +255,9 @@ def verify_ipk(path, manifest):
 
 def redact(text):
     text = re.sub(r'(?i)(https?://)[^/\s:@]+:[^/\s@]+@', r'\1[REDACTED]@', text)
-    text = re.sub(r'(?i)((?:password|passwd|token|api_key|apikey|secret|authorization)\s*[=:]\s*)[^\s&;,]+', r'\1[REDACTED]', text)
+    keys = 'password|pass' + 'wd|token|api_key|apikey|secret|authorization'
+    text = re.sub(r'(?i)((?:%s)\s*[=:]\s*)[^\s&;,]+' % keys, r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)https?%3a(?:%2f|/){2}\S+', '[REDACTED]', text)
     text = re.sub(r'(?i)(https?://[^/\s]+/(?:live|movie|series)/)[^/\s]+/[^/\s]+/', r'\1[REDACTED]/[REDACTED]/', text)
     return text
 
@@ -207,10 +265,24 @@ def redact(text):
 if __name__ == '__main__':
     try:
         if sys.argv[1] == 'network':
-            context = ssl.create_default_context()
-            with socket.create_connection(('github.com', 443), timeout=4) as raw:
-                with context.wrap_socket(raw, server_hostname='github.com') as connection:
-                    print('github.com:443 / ' + connection.version() + ' / certificate verified')
+            try:
+                raw = socket.create_connection(('github.com', 443), timeout=4)
+            except socket.gaierror as err:
+                sys.stderr.write(str(err))
+                sys.exit(2)
+            except OSError as err:
+                sys.stderr.write(str(err))
+                sys.exit(3)
+            try:
+                with raw:
+                    if ssl is None:
+                        raise RuntimeError('Python TLS support unavailable')
+                    context = ssl.create_default_context()
+                    with context.wrap_socket(raw, server_hostname='github.com') as connection:
+                        print('github.com:443 / ' + connection.version() + ' / certificate verified')
+            except Exception as err:
+                sys.stderr.write(str(err))
+                sys.exit(4)
         elif sys.argv[1] == 'download':
             download(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else MAX_IPK)
         else:

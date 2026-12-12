@@ -1,10 +1,7 @@
 # -*- coding: utf-8 -*-
 """Background worker shared by the classic UI and tools."""
-import datetime
 import queue
 import threading
-from . import plugin as p
-from Components.Pixmap import Pixmap
 from enigma import eTimer
 
 
@@ -34,7 +31,7 @@ class Worker:
                 value = operation()
                 self.queue.put(('done', value, None))
             except Exception as error:
-                self.queue.put(('done', None, str(error)))
+                self.queue.put(('done', None, str(error) or type(error).__name__))
         thread = threading.Thread(target=run, name='E2DoctorWorker')
         thread.daemon = True
         thread.start()
@@ -63,8 +60,10 @@ class Worker:
 
     def close(self):
         self.alive = False
+        self.busy = False
         self.cancel.set()
         self.timer.stop()
+        self.connection = None
         self.finished = None
         self.progress = None
 

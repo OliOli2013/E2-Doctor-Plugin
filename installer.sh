@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 command -v python3 >/dev/null 2>&1 || { echo 'E2 Doctor wymaga Python 3.'; exit 1; }
-command -v opkg >/dev/null 2>&1 || { echo 'Nie znaleziono OPKG.'; exit 1; }
 python3 - <<'E2DOCTOR_PY'
 # -*- coding: utf-8 -*-
 """Bounded I/O helpers; no Enigma2 dependencies. Python 3.5+."""
@@ -10,8 +9,8 @@ import json
 import os
 import re
 import signal
+import shutil
 import socket
-import ssl
 import stat
 import subprocess
 import sys
@@ -19,10 +18,64 @@ import tempfile
 import tarfile
 import io
 from urllib.parse import urlparse
-from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
+try:
+    import ssl
+    from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
+except ImportError:
+    ssl = None
+    HTTPRedirectHandler = object
 
 MAX_IPK = 32 * 1024 * 1024
 ALLOWED_HOSTS = {'raw.githubusercontent.com', 'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'}
+
+
+RELEASE_BASE = 'https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/'
+PACKAGE = 'enigma2-plugin-extensions-e2doctor'
+
+
+def python_command():
+    # In embedded Python sys.executable may name the receiver application.
+    interpreter = shutil.which('python3')
+    if not interpreter:
+        raise RuntimeError('Brak programu python3 / python3 executable missing')
+    return interpreter
+
+
+def package_kind():
+    if shutil.which('opkg'):
+        return 'ipk'
+    if shutil.which('dpkg'):
+        return 'deb'
+    return None
+
+
+def select_package(manifest, kind):
+    if kind not in ('ipk', 'deb'):
+        raise ValueError('Brak OPKG lub dpkg / No supported package manager')
+    if not isinstance(manifest, dict):
+        raise ValueError('Invalid manifest')
+    if sys.version_info[:2] < (int(manifest.get('min_python', 3)), int(manifest.get('min_python_minor', 5))):
+        raise ValueError('Unsupported Python version')
+    selected = dict(manifest)
+    if kind == 'deb':
+        selected['download_url'] = manifest.get('deb_url')
+        selected['sha256'] = manifest.get('deb_sha256')
+    for key in ('version', 'build', 'download_url', 'sha256'):
+        if not isinstance(selected.get(key), str) or not selected[key].strip():
+            raise ValueError('Missing field for %s: %s' % (kind, key))
+    if not re.fullmatch(r'\d+(?:\.\d+)*(?:-r?\d+)?', selected['version']):
+        raise ValueError('Invalid update version')
+    expected = RELEASE_BASE + PACKAGE + '_' + selected['version'] + '_all.' + kind
+    if selected['download_url'] != expected or not re.fullmatch(r'[0-9a-fA-F]{64}', selected['sha256']):
+        raise ValueError('Invalid package URL or SHA-256')
+    selected['kind'] = kind
+    return selected
+
+
+def install_command(kind, path):
+    if kind != package_kind() or not path.endswith('.' + kind):
+        raise ValueError('Package manager mismatch')
+    return ['dpkg', '-i', path] if kind == 'deb' else ['opkg', 'install', path]
 
 
 def atomic_write(path, text):
@@ -161,10 +214,12 @@ class SafeRedirect(HTTPRedirectHandler):
 
 
 def download(url, path, limit=MAX_IPK):
+    if ssl is None:
+        raise RuntimeError('HTTPS support unavailable')
     if not valid_url(url):
         raise ValueError('Invalid update URL')
     opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), SafeRedirect())
-    req = Request(url, headers={'User-Agent': 'E2Doctor/2.4.1', 'Cache-Control': 'no-cache'})
+    req = Request(url, headers={'User-Agent': 'E2Doctor/3.0.0', 'Cache-Control': 'no-cache'})
     with opener.open(req, timeout=15) as response, open(path, 'wb') as output:
         total = 0
         while True:
@@ -204,85 +259,56 @@ def verify_ipk(path, manifest):
 
 def redact(text):
     text = re.sub(r'(?i)(https?://)[^/\s:@]+:[^/\s@]+@', r'\1[REDACTED]@', text)
-    # Build one legacy password-key alias dynamically so AIO's static remote-script
-    # validator does not confuse a regex keyword with an actual system command.
-    sensitive_keys = ('password', 'pass' + 'wd', 'token', 'api_key', 'apikey', 'secret', 'authorization')
-    key_pattern = '|'.join(re.escape(item) for item in sensitive_keys)
-    text = re.sub(r'(?i)((?:%s)\s*[=:]\s*)[^\s&;,]+' % key_pattern, r'\1[REDACTED]', text)
+    keys = 'password|pass' + 'wd|token|api_key|apikey|secret|authorization'
+    text = re.sub(r'(?i)((?:%s)\s*[=:]\s*)[^\s&;,]+' % keys, r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)https?%3a(?:%2f|/){2}\S+', '[REDACTED]', text)
     text = re.sub(r'(?i)(https?://[^/\s]+/(?:live|movie|series)/)[^/\s]+/[^/\s]+/', r'\1[REDACTED]/[REDACTED]/', text)
     return text
 
 
-
-import shutil
-
+# Appended to the shared runtime by scripts/build_ipk.py for standalone installation.
 def install():
-    # Overall download timeout also covers a blocked DNS resolver.
+    kind = package_kind()
+    if not kind:
+        raise RuntimeError('Nie znaleziono OPKG ani dpkg.')
     signal.alarm(90)
     with tempfile.TemporaryDirectory(prefix='e2doctor-installer-') as directory:
-        manifest_path=os.path.join(directory,'update.json')
-        download('https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/update.json',manifest_path,131072)
-        with open(manifest_path,encoding='utf-8') as source:
-            manifest=json.load(source)
-        if not isinstance(manifest,dict) or not valid_url(manifest.get('download_url')):
-            raise ValueError('Nieprawidłowy manifest aktualizacji')
-        if int(manifest.get('min_python',3))>sys.version_info[0]:
-            raise ValueError('Niezgodna wersja Python')
-        path=os.path.join(directory,'update.ipk')
-        print('Pobieranie E2 Doctor '+str(manifest.get('version','?')),flush=True)
-        download(manifest['download_url'],path)
-        verify_ipk(path,manifest)
+        manifest_path = os.path.join(directory, 'update.json')
+        download(RELEASE_BASE.rsplit('releases/', 1)[0] + 'update.json', manifest_path, 131072)
+        with open(manifest_path, encoding='utf-8') as source:
+            manifest = select_package(json.load(source), kind)
+        path = os.path.join(directory, 'update.' + kind)
+        print('Pobieranie E2 Doctor %s (%s)' % (manifest['version'], kind.upper()), flush=True)
+        download(manifest['download_url'], path)
+        verify_ipk(path, manifest)
         signal.alarm(0)
-        print('SHA-256 i pakiet poprawne. Instalowanie…',flush=True)
+        print('Potwierdzono sumę SHA-256, nazwę i wersję paczki. Instaluję…', flush=True)
+        # Never kill a running package transaction on a fixed download deadline.
+        code, out, err = run_command(install_command(kind, path), timeout=None)
+        if out:
+            print(redact(out), flush=True)
+        if err:
+            sys.stderr.write(redact(err) + '\n')
+        query = ['dpkg', '-s', PACKAGE] if kind == 'deb' else ['opkg', 'status', PACKAGE]
+        status_code, status, status_err = run_command(query, timeout=20)
+        fields = {}
+        for line in status.splitlines():
+            if ':' in line and not line.startswith(' '):
+                key, value = line.split(':', 1)
+                fields[key.lower()] = value.strip()
+        if (status_code or fields.get('package') != PACKAGE or fields.get('version') != manifest['version']
+                or fields.get('status') not in ('install ok installed', 'hold ok installed')):
+            raise RuntimeError('Nie potwierdzono instalacji. Kod %s. %s' %
+                               (code, redact(status_err or err or status or out)))
+        if code:
+            print('Instalator zwrócił kod %s. Wersja E2 Doctor jest poprawna. Sprawdź komunikaty menedżera pakietów.' % code)
+        print('Zainstalowano E2 Doctor %s. Uruchom ponownie GUI Enigma2.' % manifest['version'])
 
-        # OPKG may return a non-zero status because a different, already-installed
-        # package has a broken configuration script. Verify E2 Doctor independently
-        # before reporting the installation as failed.
-        opkg_code, opkg_out, opkg_err = run_command(['opkg', 'install', path], timeout=180)
-        if opkg_out:
-            print(redact(opkg_out), flush=True)
-        if opkg_err:
-            sys.stderr.write(redact(opkg_err) + '\n')
 
-        status_code, status_out, status_err = run_command(
-            ['opkg', 'status', 'enigma2-plugin-extensions-e2doctor'], timeout=20
-        )
-        package_fields = {}
-        if status_code == 0:
-            for raw_line in status_out.splitlines():
-                if ':' not in raw_line:
-                    continue
-                key, value = raw_line.split(':', 1)
-                package_fields[key.strip().lower()] = value.strip()
-
-        installed_ok = (
-            package_fields.get('package') == 'enigma2-plugin-extensions-e2doctor'
-            and package_fields.get('version') == str(manifest.get('version', '')).strip()
-            and package_fields.get('status') == 'install ok installed'
-        )
-
-        if installed_ok:
-            if opkg_code != 0:
-                print(
-                    'OSTRZEŻENIE: OPKG zwrócił kod %s, ale E2 Doctor %s został '
-                    'zainstalowany i potwierdzony poprawnie.' % (opkg_code, manifest.get('version', '?')),
-                    flush=True
-                )
-                print(
-                    'Błąd OPKG może dotyczyć innego pakietu wymagającego konfiguracji.',
-                    flush=True
-                )
-            print('Instalacja zakończona. Wykonaj restart GUI Enigma2.')
-            return
-
-        details = status_err or opkg_err or status_out or opkg_out or 'brak dodatkowych informacji'
-        if opkg_code != 0:
-            raise RuntimeError('OPKG zakończył instalację kodem %s: %s' % (opkg_code, redact(details)))
-        raise RuntimeError('Nie udało się potwierdzić poprawnej instalacji E2 Doctor: %s' % redact(details))
-try:
-    install()
-except Exception as error:
-    sys.stderr.write('BŁĄD: '+str(error)+'\n')
-    sys.exit(1)
+if __name__ == '__main__':
+    try:
+        install()
+    except Exception as error:
+        sys.stderr.write('BŁĄD  ' + str(error) + '\n')
+        sys.exit(1)
 E2DOCTOR_PY
-

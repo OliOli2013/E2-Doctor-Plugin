@@ -9,6 +9,8 @@ class Component:
         self.list=[]
         self.index=0
         self.l=self
+    def show(self): self.visible=True
+    def hide(self): self.visible=False
     def setText(self,x): self.text=x
     def getText(self): return self.text
     def setValue(self,x): self.value=x
@@ -28,6 +30,12 @@ class Component:
         if self.list:self.index=(self.index+1)%len(self.list)
         for fn in self.onSelectionChanged:fn()
     def moveToIndex(self,x):self.index=x
+
+class CanvasSource(Component):
+    def clear(self): self.draws=[]
+    def fill(self,*args): self.draws.append(('fill',args))
+    def line(self,*args): self.draws.append(('line',args))
+    def flush(self): self.flushed=True
 
 class Screen(dict):
     def __init__(self,session,*args):
@@ -61,11 +69,13 @@ def install(width=1280,height=720):
       'Components.ActionMap':{'ActionMap':Component},'Components.Label':{'Label':Component},
       'Components.MenuList':{'MenuList':Component},'Components.ScrollLabel':{'ScrollLabel':Component},
       'Components.Sources.StaticText':{'StaticText':Component},'Components.Pixmap':{'Pixmap':Component},
+      'Components.Sources.CanvasSource':{'CanvasSource':CanvasSource},
+      'Components.Renderer.Canvas':{'Canvas':Component},
       'Components.ProgressBar':{'ProgressBar':Component},
       'Components.MultiContent':{'MultiContentEntryText':lambda **kw:kw,'MultiContentEntryPixmapAlphaBlend':lambda **kw:kw},
       'Tools.LoadPixmap':{'LoadPixmap':lambda *args,**kwargs:None},
       'Components.Language':{'language':types.SimpleNamespace(getLanguage=lambda:'pl_PL')},
-      'enigma':{'eListboxPythonMultiContent':object,'gFont':lambda *args:args,'eTimer':Timer,
+      'enigma':{'eCanvas':types.SimpleNamespace(drawLine=True),'eListboxPythonMultiContent':object,'gFont':lambda *args:args,'eTimer':Timer,
                 'getDesktop':lambda _:types.SimpleNamespace(size=lambda:types.SimpleNamespace(width=lambda:width,height=lambda:height)),
                 'RT_HALIGN_LEFT':0,'RT_VALIGN_CENTER':1,'RT_HALIGN_CENTER':2,'RT_HALIGN_RIGHT':4,'RT_VALIGN_TOP':8}
     }

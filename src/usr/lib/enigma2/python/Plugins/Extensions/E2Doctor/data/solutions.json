@@ -18,12 +18,24 @@
     "consequences": "W menu list kanałów mogą pojawiać się puste pozycje, komunikaty o błędach lub niepełna lista.",
     "restart": "Restart GUI nie jest wymagany, jeśli przeładowanie listy zakończy się poprawnie.",
     "steps": [
-      "Wykonaj kopię plików indeksu bukietów.",
-      "Usuń tylko linie odwołujące się do nieistniejących plików.",
-      "Nie usuwaj istniejących plików userbouquet.",
-      "Po naprawie przeładuj listę kanałów."
+      "Sprawdź, czy zakończył się import listy kanałów.",
+      "Otwórz podgląd żółtym przyciskiem. Wtyczka poprawi jednoznaczne różnice w wielkości liter i pominie niepewne przypadki.",
+      "Zweryfikuj wpisy oznaczone do usunięcia. Naprawa tworzy kopię zmienianych indeksów i przeładowuje bukiety.",
+      "W Narzędziach możesz cofnąć ostatnią zmianę, jeśli od tego czasu indeksy nie były edytowane."
     ],
     "title": "Indeks zawiera odwołania do nieistniejących bukietów"
+  },
+  "cache_invalid": {
+    "action": "rebuild_cache",
+    "action_label": "Odbuduj cache",
+    "cause": "Plik pamięci podręcznej ma nieprawidłową sygnaturę Pythona lub jest krótszy niż wymagany nagłówek z kodem.",
+    "consequences": "Wtyczka może się nie uruchamiać lub przy każdym starcie ponawiać kompilację.",
+    "steps": [
+      "Otwórz podgląd żółtym klawiszem i sprawdź nazwy plików.",
+      "Zatwierdź odbudowę zielonym klawiszem. E2 Doctor użyje lokalnych źródeł PY.",
+      "Jeśli kompilacja nie powiedzie się, sprawdź zgodność kodu źródłowego z wersją Pythona w tunerze."
+    ],
+    "title": "Uszkodzony nagłówek PYC"
   },
   "crash_generic": {
     "cause": "Log zawiera ślad awarii, ale E2 Doctor nie rozpoznał jednoznacznej kategorii problemu.",
@@ -289,14 +301,12 @@
   },
   "opkg_lock": {
     "action": "remove_opkg_lock",
-    "action_label": "Usuń blokadę OPKG",
-    "cause": "Poprzednia instalacja lub aktualizacja została przerwana i pozostawiła plik blokady.",
+    "action_label": "Sprawdź blokadę OPKG",
+    "cause": "Plik blokady może pozostać na dysku po zakończeniu OPKG.",
     "consequences": "Kolejne operacje OPKG mogą kończyć się informacją, że menedżer pakietów jest zajęty.",
     "steps": [
-      "Upewnij się, że żadna instalacja ani aktualizacja obecnie nie trwa.",
-      "Usuń wyłącznie nieaktywny plik blokady.",
-      "Ponownie uruchom operację OPKG.",
-      "Jeżeli blokada wraca, sprawdź log instalacji i wolne miejsce we flashu."
+      "Poczekaj na zakończenie instalacji.",
+      "Sprawdź dostępność blokady w Narzędziach E2 Doctor. Samo istnienie pliku nie oznacza błędu."
     ],
     "title": "Pozostała nieaktywna blokada OPKG"
   },

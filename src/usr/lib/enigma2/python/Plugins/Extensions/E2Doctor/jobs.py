@@ -36,8 +36,7 @@ def install():
             'sync_time':p.sync_system_time,
             'safe_ram_refresh':p.safe_ram_refresh,
             'emergency_report':p.emergency_report,
-            'safe_flash_cleanup':lambda:p.perform_safe_flash_cleanup(getattr(self,'_e2d_flash_entries',None)),
-            'cleanup_crashlogs':p.cleanup_old_crashlogs,
+            'remove_opkg_lock':p.remove_inactive_opkg_locks,
         }
         if action not in tasks:
             return original(self)
@@ -46,19 +45,13 @@ def install():
                 return self._show_action_message(p.L('Operacja nie powiodła się:\n','Operation failed:\n')+error,False,True)
             if action in ('find_large_files','show_processes','network_test','storage_diagnostic'):
                 return self._open_action_text(p.action_title(action),value,p.L('Analiza bez zmiany konfiguracji','Read-only analysis'))
-            if action=='safe_flash_cleanup':
-                removed,failed,recovered=value
-                message=p.L('Usunięto: %d; odzyskano: %s','Removed: %d; recovered: %s')%(len(removed),p.format_bytes(recovered))
-                if failed:
-                    message+='\n'+'\n'.join(failed)
-                return self._show_action_message(message,bool(removed),bool(failed))
             if action=='safe_ram_refresh':
                 before,after=value
                 message=p.L('Dostępny RAM przed: %s\nPo: %s','Available RAM before: %s\nAfter: %s')%(p.format_bytes(before),p.format_bytes(after))
             elif action=='emergency_report':
                 message=p.L('Raport zapisano:\n','Report saved:\n')+value
-            elif action=='cleanup_crashlogs':
-                message=p.L('Usunięto crashlogów: %d','Crashlogs removed: %d')%len(value)
+            elif action=='remove_opkg_lock':
+                return self._show_action_message(p.L('Brak aktywnej blokady OPKG.', 'No active OPKG lock.'),False)
             else:
                 message=p.L('Polecenie usługi zakończyło się poprawnie.\n','Service command completed successfully.\n')+str(value[0])
             self._show_action_message(message,action!='emergency_report')

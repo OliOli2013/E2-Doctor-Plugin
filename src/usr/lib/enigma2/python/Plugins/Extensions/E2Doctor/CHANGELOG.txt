@@ -1,3 +1,12 @@
+# E2 Doctor 3.0.0 — 2026-12-12
+
+- Klawisz 1 otwiera wykresy CPU, RAM, temperatury, partycji systemowej, sieci i sygnału DVB. Historia pokazuje też parametry zapisane przy skanie.
+- Klawisz 2 przygotowuje plan napraw. Można poprawić odwołania w indeksach, odbudować uszkodzony cache Python 3 i opcjonalnie usunąć stare logi Enigma2.
+- Podgląd plików, kontrola stanu nagrywania, kopie indeksów i ponowny skan z porównaniem wyników. Ochrona zmian wykonanych po podglądzie lub naprawie.
+- Poprawione rozpoznawanie źródła DVB, stanu LOCK oraz brakujących danych. Rozróżnienie błędów DNS, TCP i TLS. Monitor działa w tle.
+- Wspólny kod w pakietach IPK i DEB. Aktualizator i instalator wybierają wariant na podstawie wykrytego menedżera pakietów.
+- 58 testów na Pythonie 3.12 i 3.13 z atrapami API. Pozostaje weryfikacja na odbiorniku.
+
 # E2 Doctor 2.4.1 — 2026-09-10
 
 - Przywrócona szata graficzna z wersji 2.3: logo, ocena kondycji, kolorowe liczniki i lista modułów.

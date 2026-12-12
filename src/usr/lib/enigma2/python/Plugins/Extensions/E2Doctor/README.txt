@@ -1,46 +1,24 @@
-# E2 Doctor 2.4.1
+E2 Doctor 3.0.0 | Enigma2 Python 3 | Paweł Pawełek
 
-Centrum diagnostyki i narzędzi Enigma2. Python 3, pakiet OPKG/IPK. Autor: Paweł Pawełek.
+1   Wykresy systemu, sieci, DVB i historii
+2   Automatyczna naprawa z podglądem
+0   Aktualizacja z GitHub
+Czerwony   Skan
+Żółty   Raport
+INFO   Narzędzia i cofanie zmian
+MENU   Ustawienia
 
-Przywrócony wygląd wersji 2.3: duże logo, ocena kondycji tunera, kolorowe liczniki i lista modułów z ikonami, PL/EN. Diagnostyka i pobieranie aktualizacji działają poza wątkiem GUI. Szczegóły zmian, testów i ograniczeń: [audyt funkcji 2.4.0](docs/AUDYT-2.4.0-PL.md) oraz [zmiany 2.4.1](docs/ZMIANY-2.4.1-PL.md).
+W planie napraw żółty pokazuje pliki, OK zmienia wybór, zielony
+przechodzi do potwierdzenia. Wtyczka wykonuje ponowny skan.
+Kopie indeksów są w /etc/enigma2/e2doctor/backups.
+Odbudowa PYC wymaga lokalnego źródła PY. Usuwanie logów jest
+domyślnie odznaczone i nie można go cofnąć.
 
-## Instalacja
+1   Live charts and history
+2   Repair preview
+0   GitHub update
+Press yellow in the repair plan to inspect files, OK to toggle a group
+and green to confirm. Old crashlog deletion is opt-in and irreversible.
+Use INFO to restore the most recent unchanged bouquet index backup.
 
-Pobierz `releases/enigma2-plugin-extensions-e2doctor_2.4.1_all.ipk`, skopiuj do `/tmp`, a następnie:
-
-```sh
-opkg install /tmp/enigma2-plugin-extensions-e2doctor_2.4.1_all.ipk
-```
-
-Po poprawnej instalacji wykonaj restart GUI z menu tunera. Ustawienia i historia są w `/etc/enigma2/e2doctor`; paczka ich nie zastępuje. Jeżeli OPKG zgłosi brak zależności, sprawdź feedy właściwe dla swojego obrazu. Nie używaj `--force-depends`.
-
-Istniejący aktualizator 2.3 może pobrać wydanie po publikacji nowego `update.json` oraz IPK pod podanym w nim adresem. Dla tej pierwszej aktualizacji można też użyć instalacji ręcznej.
-
-## Publikacja plików na GitHubie
-
-1. Wgraj zawartość paczki do katalogu głównego repozytorium, zachowując `src/`, `packaging/`, `scripts/`, `tests/`, `docs/` i `releases/`.
-2. Nie twórz dodatkowego katalogu nadrzędnego w repozytorium. Wgraj cały katalog źródeł — `plugin.py` korzysta z nowych modułów.
-3. Zatwierdź IPK i `update.json` w jednym commicie. Jeżeli publikujesz oddzielnie, najpierw IPK, a manifest na końcu.
-4. Nie zmieniaj nazwy IPK bez zmiany `download_url` i nie podmieniaj bajtów IPK bez przeliczenia `sha256`.
-5. Starsze pliki w `releases/` mogą pozostać. Nowy manifest wskazuje tylko wersję 2.4.1.
-
-## Pilot
-
-Czerwony: skan. Zielony/OK: otwórz wynik/działanie. Żółty: raport. Niebieski/EXIT: wyjście. Góra/dół: wybór modułu. MENU: ustawienia. 0: aktualizacja.
-
-## Budowanie i testy
-
-Na komputerze z Pythonem 3.12+:
-
-```sh
-sh build_ipk.sh
-python3 -m unittest discover -s tests -v
-```
-
-Budowa aktualizuje manifest i sumy kontrolne. Raport awaryjny na tunerze: `e2doctor-report`.
-
-Przed szeroką publikacją sprawdź IPK na jednym odbiorniku. Testy lokalne używają atrap API Enigma2; nie zastępują testu obrazu, pilota, głowic i usług. Python 2 oraz DreamOS/DEB nie są obsługiwane.
-
-## English
-
-E2 Doctor 2.4.1 restores the original 2.3 dashboard while retaining background scans, update validation, safer cleanup and other 2.4.0 fixes. Intended for Python 3 Enigma2 images using OPKG. Local tests passed; physical receiver validation is still required. Install the IPK, then restart the GUI. Publish the complete source tree and matching IPK/manifest together.
+https://github.com/OliOli2013/E2-Doctor-Plugin
