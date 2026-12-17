@@ -35,10 +35,10 @@ except Exception:
 try:
     from . import PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_EMAIL, PLUGIN_BUILD
 except Exception:
-    PLUGIN_VERSION = "3.1.0"
+    PLUGIN_VERSION = "3.1.1"
     PLUGIN_AUTHOR = "Paweł Pawełek"
     PLUGIN_EMAIL = "aio-iptv@wp.pl"
-    PLUGIN_BUILD = "20261217-1"
+    PLUGIN_BUILD = "20261217-2"
 
 PLUGIN_PATH = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = "/etc/enigma2/settings"
@@ -1370,7 +1370,7 @@ def make_report(results):
     score = calculate_health_score(results)
     counts = result_counts(results)
     lines = [
-        "RAPORT DIAGNOSTYCZNY E2 DOCTOR 3.1.0",
+        "RAPORT DIAGNOSTYCZNY E2 DOCTOR 3.1.1",
         "=" * 78,
         "Utworzono: %s" % now.strftime("%Y-%m-%d %H:%M:%S"),
         "Wersja wtyczki: %s" % PLUGIN_VERSION,
@@ -2517,6 +2517,7 @@ class E2DoctorUpdateScreen(Screen):
         self.onClose.append(lambda: shutil.rmtree(self.temp_dir, ignore_errors=True))
         self.manifest = None
         self.update_available = False
+        self.restart_pending = False
         self.busy = False
         self.checked_once = False
         self.console = None
@@ -2526,7 +2527,7 @@ class E2DoctorUpdateScreen(Screen):
         self["title"] = Label("Aktualizacja E2 Doctor z GitHub")
         self["subtitle"] = Label("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK / DEB")
         self["source"] = Label("Źródło: github.com/OliOli2013/E2-Doctor-Plugin")
-        self["local_title"] = Label("ZAINSTALOWANA WERSJA")
+        self["local_title"] = Label("AKTYWNA WERSJA GUI")
         self["local_version"] = Label(PLUGIN_VERSION)
         self["remote_title"] = Label("WERSJA NA GITHUB")
         self["remote_version"] = Label("sprawdzanie...")
@@ -2575,7 +2576,13 @@ class E2DoctorUpdateScreen(Screen):
         self.manifest = None
         self.update_available = False
         self._set_status(L("Sprawdzanie aktualizacji…", "Checking for updates…"))
-        self.update_worker.start(fetch_update_manifest, self._manifest_finished)
+        def inspect_update():
+            manifest = fetch_update_manifest()
+            manifest['_installed'] = runtime.installed_identity(PLUGIN_PATH, manifest.get('kind'))
+            return manifest
+        if not self.update_worker.start(inspect_update, self._manifest_finished):
+            self.busy = False
+            self._set_status(L("Zadanie już trwa", "Task already running"))
 
     def _manifest_finished(self, manifest, error):
         self.busy = False
@@ -2585,6 +2592,18 @@ class E2DoctorUpdateScreen(Screen):
             self["key_green"].setText(L("Spróbuj ponownie", "Try again"))
             return
         self.manifest = manifest
+        installed = manifest.get('_installed')
+        self.restart_pending = bool(installed and installed != (PLUGIN_VERSION, PLUGIN_BUILD))
+        self["local_title"].setText(L("WERSJA NA DYSKU", "ON-DISK VERSION") if installed else L("AKTYWNA WERSJA GUI", "RUNNING GUI VERSION"))
+        self["local_version"].setText(installed[0] if installed else PLUGIN_VERSION)
+        self["remote_version"].setText(manifest["version"])
+        if self.restart_pending:
+            self.update_available = False
+            self._set_status(L("RESTART GUI", "RESTART GUI"), L(
+                "Wersja %s jest prawidłowo zainstalowana, ale GUI nadal używa %s. Zrestartuj GUI przed kolejną aktualizacją.",
+                "Version %s is installed, but GUI still runs %s. Restart GUI before another update.") % (installed[0], PLUGIN_VERSION))
+            self["key_green"].setText(L("Restart GUI", "Restart GUI"))
+            return
         self.update_available = _remote_is_newer(manifest["version"], manifest["build"])
         self["remote_version"].setText(manifest["version"])
         self["notes"].setText("\n".join(str(x) for x in manifest.get("notes", [])))
@@ -2593,6 +2612,10 @@ class E2DoctorUpdateScreen(Screen):
 
     def green_action(self):
         if self.busy:
+            return
+        if self.restart_pending:
+            self.session.openWithCallback(self._restart_gui_answer, MessageBox,
+                L("Uruchomić ponownie GUI, aby wczytać już zainstalowaną wersję?", "Restart GUI to load the installed version?"), MessageBox.TYPE_YESNO, default=False)
             return
         if not self.manifest or not self.update_available:
             self.check_update()
@@ -2692,29 +2715,26 @@ class E2DoctorUpdateScreen(Screen):
             os.unlink(self.temp_ipk)
         except Exception:
             pass
-        if int(return_code) == 0:
-            try:
-                with open(os.path.join(PLUGIN_PATH, "__init__.py"), "r", encoding="utf-8") as source:
-                    installed_tree = ast.parse(source.read())
-                installed_values = {}
-                for node in installed_tree.body:
-                    if isinstance(node, ast.Assign):
-                        for target in node.targets:
-                            if isinstance(target, ast.Name) and target.id in ("PLUGIN_VERSION", "PLUGIN_BUILD"):
-                                installed_values[target.id] = ast.literal_eval(node.value)
-                if installed_values.get("PLUGIN_VERSION") != self.install_manifest["version"] or installed_values.get("PLUGIN_BUILD") != self.install_manifest["build"]:
-                    raise ValueError("Installed files do not match the requested version/build")
-            except Exception as error:
-                return_code = 1
-                output += "\n" + str(error)
+        expected = (self.install_manifest["version"], self.install_manifest["build"])
+        installed = runtime.installed_identity(PLUGIN_PATH, self.install_manifest.get("kind"))
+        same_package = (int(return_code) == 255 and self.install_manifest.get("kind") == "ipk" and
+                        "matches the installed version" in output.lower())
+        if installed != expected:
+            return_code = int(return_code) or 1
+            output += "\n" + L("Nie potwierdzono zgodności plików i bazy pakietów.", "Installed files and package database do not match.")
+        elif same_package:
+            return_code = 0
         if int(return_code) != 0:
             self._set_status("BŁĄD INSTALACJI", L("Instalator zwrócił kod %s.\n\n%s", "Installation returned code %s.\n\n%s") % (return_code, runtime.redact(output[-2500:])))
             self["key_green"].setText("Sprawdź ponownie")
             return
         self.update_available = False
         self.manifest = None
+        self.restart_pending = expected != (PLUGIN_VERSION, PLUGIN_BUILD)
+        self["local_title"].setText(L("WERSJA NA DYSKU", "ON-DISK VERSION"))
+        self["local_version"].setText(expected[0])
         self._set_status("AKTUALIZACJA ZAINSTALOWANA", "Nowa wersja E2 Doctor została zainstalowana poprawnie. Wykonaj restart GUI, aby wczytać nowe pliki.")
-        self["key_green"].setText(L("Gotowe", "Done"))
+        self["key_green"].setText(L("Restart GUI", "Restart GUI"))
         self.session.openWithCallback(
             self._restart_gui_answer,
             MessageBox,
@@ -2845,7 +2865,7 @@ def dashboard_skin_22():
 
 
 # -----------------------------------------------------------------------------
-# E2 Doctor 3.1.0 - język systemu (PL/EN) i poprawione skalowanie ikon
+# E2 Doctor 3.1.1 - język systemu (PL/EN) i poprawione skalowanie ikon
 # -----------------------------------------------------------------------------
 DEFAULT_SETTINGS["language"] = "auto"
 
@@ -4054,7 +4074,7 @@ def _update_init_guarded_23(self, session):
     self["title"].setText(L("Aktualizacja E2 Doctor z GitHub", "Update E2 Doctor from GitHub"))
     self["subtitle"].setText(L("Bezpieczne sprawdzanie wersji, weryfikacja SHA-256 i instalacja IPK / DEB", "Safe version check, SHA-256 verification and IPK / DEB installation"))
     self["source"].setText("github.com/OliOli2013/E2-Doctor-Plugin  |  build " + PLUGIN_BUILD)
-    self["local_title"].setText(L("ZAINSTALOWANA WERSJA", "INSTALLED VERSION"))
+    self["local_title"].setText(L("AKTYWNA WERSJA GUI", "RUNNING GUI VERSION"))
     self["remote_title"].setText(L("WERSJA NA GITHUB", "GITHUB VERSION"))
     self["status_title"].setText(L("STATUS AKTUALIZACJI", "UPDATE STATUS"))
     self["notes_title"].setText(L("Informacje o wydaniu", "Release information"))

@@ -4,6 +4,7 @@ command -v python3 >/dev/null 2>&1 || { echo 'E2 Doctor wymaga Python 3.'; exit 
 python3 - <<'E2DOCTOR_PY'
 # -*- coding: utf-8 -*-
 """Bounded I/O helpers; no Enigma2 dependencies. Python 3.5+."""
+import ast
 import hashlib
 import json
 import os
@@ -76,6 +77,44 @@ def install_command(kind, path):
     if kind != package_kind() or not path.endswith('.' + kind):
         raise ValueError('Package manager mismatch')
     return ['dpkg', '-i', path] if kind == 'deb' else ['opkg', 'install', path]
+
+
+
+def installed_identity(plugin_path, kind=None):
+    """Read installed source metadata and exact package state without importing cached code."""
+    try:
+        with open(os.path.join(plugin_path, '__init__.py'), encoding='utf-8') as source:
+            tree = ast.parse(source.read(32768))
+        values = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in ('PLUGIN_VERSION', 'PLUGIN_BUILD'):
+                        values[target.id] = ast.literal_eval(node.value)
+        version, build = values.get('PLUGIN_VERSION'), values.get('PLUGIN_BUILD')
+        if not isinstance(version, str) or not isinstance(build, str):
+            return None
+        kind = kind or package_kind()
+        if kind not in ('ipk', 'deb'):
+            return None
+        query = ['dpkg', '-s', PACKAGE] if kind == 'deb' else ['opkg', 'status', PACKAGE]
+        code, result, _ = run_command(query, timeout=5)
+        if code:
+            return None
+        for record in re.split(r'\n\s*\n', result.strip()):
+            fields = {}
+            for line in record.splitlines():
+                if ':' in line and not line.startswith((' ', '\t')):
+                    key, val = line.split(':', 1)
+                    fields[key.lower()] = val.strip()
+            state = fields.get('status', '').split()
+            if (fields.get('package') == PACKAGE and fields.get('version') == version and
+                    len(state) == 3 and state[0] in ('install', 'hold') and
+                    state[1] in ('ok', 'user') and state[2] == 'installed'):
+                return (version, build)
+    except (OSError, ValueError, SyntaxError, TypeError):
+        pass
+    return None
 
 
 def atomic_write(path, text):

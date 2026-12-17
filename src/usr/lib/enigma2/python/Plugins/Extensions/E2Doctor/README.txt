@@ -1,4 +1,4 @@
-E2 Doctor 3.1.0 | Enigma2 Python 3 | Paweł Pawełek
+E2 Doctor 3.1.1 | Enigma2 Python 3 | Paweł Pawełek
 
 1   Wykresy systemu, sieci, DVB i historii
 2   Automatyczna naprawa z podglądem

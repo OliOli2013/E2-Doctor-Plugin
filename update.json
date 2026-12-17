@@ -1,12 +1,13 @@
 {
   "name": "E2 Doctor",
-  "version": "3.1.0",
-  "build": "20261217-1",
+  "version": "3.1.1",
+  "build": "20261217-2",
   "release_date": "2026-12-17",
   "min_python": 3,
-  "download_url": "https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.1.0_all.ipk",
-  "sha256": "dc1cec3762e436841712f7ade63cdd2bafb8ab1fdb22cebbb3cba8ed1226a85d",
+  "download_url": "https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.1.1_all.ipk",
+  "sha256": "39ba76e5b6c535dd7930c9c8cb404a3becb3b00464af6f07723b784e66fc4181",
   "notes": [
+    "Rozpoznawanie wersji na dysku i w GUI; poprawna obsługa OPKG 255, gdy pakiet już istnieje.",
     "Naprawa awarii planu napraw na Vu+ Duo 4K SE / OpenATV 7.6.",
     "Bezpieczniejszy plan napraw: widoczne błędy odczytu i blokada przy nieznanym stanie timeshift.",
     "Wykresy systemu, sieci, DVB i historii. Naciśnij 1.",
@@ -14,6 +15,7 @@
     "Pakiety IPK i DEB. Poprawiono odczyt LOCK, test DNS i TLS."
   ],
   "notes_en": [
+    "Detect installed vs running version; recognize OPKG already-installed code 255 after verification.",
     "Fix RepairPlan crash reported on Vu+ Duo 4K SE / OpenATV 7.6.",
     "Safer repair plan: visible read errors and fail closed on unknown timeshift.",
     "System, network, DVB and scan history charts. Press 1.",
@@ -21,6 +23,6 @@
     "IPK and DEB packages. Improved LOCK, DNS and TLS diagnostics."
   ],
   "min_python_minor": 5,
-  "deb_url": "https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.1.0_all.deb",
-  "deb_sha256": "ac271f7a7a5734b78a363e6c0e15922bdb8e930519bab6cb6fede68c0f9dc674"
+  "deb_url": "https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.1.1_all.deb",
+  "deb_sha256": "f98df9a99ef6a169586ce2f3259e93042ad7ecce580cd4e841aff0e4d6995f51"
 }

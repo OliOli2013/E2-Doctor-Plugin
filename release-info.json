@@ -1,5 +1,5 @@
 {
-  "tag": "3.1.0",
-  "title": "E2 Doctor 3.1.0 – Compatibility & Repair Safety",
-  "notes": "PL: Naprawa awarii RepairPlan (Screen.keys) zgłoszonej na Vu+ Duo 4K SE / OpenATV 7.6, widoczne błędy planu, ochrona przy nieznanym stanie timeshift. EN: Fix Screen.keys collision, improve repair plan errors and fail closed on unknown timeshift. IPK/DEB. FREE. Headless regression tests; receiver verification still required."
+  "tag": "3.1.1",
+  "title": "E2 Doctor 3.1.1 — Aktualizacja i restart GUI",
+  "notes": "PL: Rozróżnienie wersji GUI i pakietu, rozpoznanie ponownej instalacji OPKG 255 tylko po potwierdzeniu bazy i plików; restart GUI bez zbędnej reinstalacji. Zawiera poprawkę RepairPlan z 3.1.0. EN: distinguish loaded and installed versions; handle OPKG already installed only after package and file verification. IPK/DEB."
 }

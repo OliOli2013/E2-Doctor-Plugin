@@ -147,6 +147,42 @@ class ReleaseTests(unittest.TestCase):
         screen._install_finished(0)
         self.assertIn('BŁĄD',screen['status'].getText())
         screen.close()
+    def test_matching_package_code_255_requests_restart(self):
+        screen=p.E2DoctorUpdateScreen(Session())
+        screen.install_manifest={'version':'3.1.1','build':'test-new-build','kind':'ipk'}
+        screen.console_output=['Refusing to load file as it matches the installed version']
+        with patch.object(r,'installed_identity',return_value=('3.1.1','test-new-build')):
+            screen._install_finished(255)
+        self.assertIn('ZAINSTALOWANA',screen['status'].getText())
+        self.assertTrue(screen.restart_pending)
+        screen.close()
+
+    def test_unrelated_package_error_is_not_silently_ignored(self):
+        screen=p.E2DoctorUpdateScreen(Session())
+        screen.install_manifest={'version':'3.1.1','build':'test-new-build','kind':'ipk'}
+        screen.console_output=['unrelated package database error']
+        with patch.object(r,'installed_identity',return_value=('3.1.1','test-new-build')):
+            screen._install_finished(255)
+        self.assertIn('BŁĄD',screen['status'].getText())
+        screen.close()
+
+    def test_pending_restart_blocks_duplicate_download(self):
+        screen=p.E2DoctorUpdateScreen(Session())
+        screen._manifest_finished({'version':'99.0','build':'future','notes':[],
+                                  '_installed':('99.0','future')},None)
+        self.assertTrue(screen.restart_pending)
+        self.assertFalse(screen.update_available)
+        self.assertEqual(screen['local_version'].getText(),'99.0')
+        self.assertIn('RESTART',screen['status'].getText())
+        screen.close()
+
+    def test_identity_confirms_files_and_package_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory,'__init__.py').write_text('PLUGIN_VERSION = "3.1.1"\nPLUGIN_BUILD = "test"\n')
+            for state, expected in [('install user installed',('3.1.1','test')),('install ok unpacked',None)]:
+                with patch.object(r,'run_command',return_value=(0,'Package: '+r.PACKAGE+'\nVersion: 3.1.1\nStatus: '+state,'')):
+                    self.assertEqual(r.installed_identity(directory,'ipk'),expected)
+
     def test_manifest_arrives_after_paint(self):
         screen=p.E2DoctorUpdateScreen(Session())
         with patch.object(p,'fetch_update_manifest',return_value={'version':'99.0','build':'1','notes':['fixture']}):

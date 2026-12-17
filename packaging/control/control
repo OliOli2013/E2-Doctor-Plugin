@@ -1,5 +1,5 @@
 Package: enigma2-plugin-extensions-e2doctor
-Version: 3.1.0
+Version: 3.1.1
 Architecture: all
 Maintainer: Paweł Pawełek <aio-iptv@wp.pl>
 Depends: python3-core, python3-json, python3-compression, python3-netclient, python3-threading

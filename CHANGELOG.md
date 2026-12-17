@@ -1,3 +1,9 @@
+# 3.1.1 — 17.12.2026
+
+- Instalator odróżnia uruchomiony kod GUI od zainstalowanego pakietu.
+- Status OPKG 255 przy tej samej wersji nie jest mylnie prezentowany jako błąd, gdy baza i pliki potwierdzają oczekaną wersję.
+- Restart GUI przed kolejną aktualizacją; zachowano zabezpieczenia nagrań.
+
 # E2 Doctor 3.1.0 — 2026-12-17
 
 - Naprawiono kolizję metody Screen.keys() w planie napraw (Vu+ Duo 4K SE / OpenATV 7.6).
