@@ -35,10 +35,10 @@ except Exception:
 try:
     from . import PLUGIN_VERSION, PLUGIN_AUTHOR, PLUGIN_EMAIL, PLUGIN_BUILD
 except Exception:
-    PLUGIN_VERSION = "3.0.0"
+    PLUGIN_VERSION = "3.1.0"
     PLUGIN_AUTHOR = "Paweł Pawełek"
     PLUGIN_EMAIL = "aio-iptv@wp.pl"
-    PLUGIN_BUILD = "20261212-1"
+    PLUGIN_BUILD = "20261217-1"
 
 PLUGIN_PATH = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = "/etc/enigma2/settings"
@@ -1370,7 +1370,7 @@ def make_report(results):
     score = calculate_health_score(results)
     counts = result_counts(results)
     lines = [
-        "RAPORT DIAGNOSTYCZNY E2 DOCTOR 3.0.0",
+        "RAPORT DIAGNOSTYCZNY E2 DOCTOR 3.1.0",
         "=" * 78,
         "Utworzono: %s" % now.strftime("%Y-%m-%d %H:%M:%S"),
         "Wersja wtyczki: %s" % PLUGIN_VERSION,
@@ -2845,7 +2845,7 @@ def dashboard_skin_22():
 
 
 # -----------------------------------------------------------------------------
-# E2 Doctor 3.0.0 - język systemu (PL/EN) i poprawione skalowanie ikon
+# E2 Doctor 3.1.0 - język systemu (PL/EN) i poprawione skalowanie ikon
 # -----------------------------------------------------------------------------
 DEFAULT_SETTINGS["language"] = "auto"
 

@@ -1,5 +1,5 @@
 {
-  "tag": "3.0.0",
-  "title": "E2 Doctor 3.0.0",
-  "notes": "Wykresy systemowe, sieci, DVB i historii. Bezpieczna naprawa z podglądem planu, kopią i ponownym skanem. Instalacja IPK i DEB na Enigma2 z Pythonem 3. Paczki zgodne z manifestem z 12 grudnia 2026."
+  "tag": "3.1.0",
+  "title": "E2 Doctor 3.1.0 – Compatibility & Repair Safety",
+  "notes": "PL: Naprawa awarii RepairPlan (Screen.keys) zgłoszonej na Vu+ Duo 4K SE / OpenATV 7.6, widoczne błędy planu, ochrona przy nieznanym stanie timeshift. EN: Fix Screen.keys collision, improve repair plan errors and fail closed on unknown timeshift. IPK/DEB. FREE. Headless regression tests; receiver verification still required."
 }

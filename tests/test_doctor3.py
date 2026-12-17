@@ -446,6 +446,33 @@ class RepairTests(unittest.TestCase):
             self.assertIsNone(screen.connection)
 
 
+class ScreenCompatibilityTests(unittest.TestCase):
+    def test_repair_plan_preserves_screen_mapping_contract(self):
+        for keys in (autofix.KEYS, ('bouquets',)):
+            screen = autofix.RepairPlan(receiver(), keys)
+            # OpenATV 7.6 calls keys() while applying the skin.
+            self.assertTrue(callable(screen.keys))
+            for key in screen.keys():
+                self.assertIsNotNone(screen[key])
+            self.assertEqual(screen.repair_keys, keys)
+            screen.close()
+
+    def test_plan_errors_cannot_be_selected(self):
+        screen = autofix.RepairPlan(receiver(), ('cache',))
+        screen.ready(({'cache': [('x', 'y', 'z')]}, {'cache': 'read error'}), None)
+        screen.toggle()
+        self.assertFalse(screen.selected)
+        self.assertIn('1', screen['status'].getText())
+        screen.ready(None, 'failure')
+        self.assertEqual(screen.errors, {})
+        screen.close()
+
+    def test_unknown_timeshift_blocks_repair(self):
+        session = receiver()
+        session.nav.getCurrentService = lambda: (_ for _ in ()).throw(RuntimeError('unavailable'))
+        self.assertIsNone(autofix.recording(session))
+
+
 class PackageTests(unittest.TestCase):
     def test_manifest_both_formats_and_payloads(self):
         doc = json.loads((BASE/'update.json').read_text())

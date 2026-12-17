@@ -1,10 +1,14 @@
-# E2 Doctor 3.0.0
+# E2 Doctor 3.1.0
 
 **Diagnostyka Enigma2 po polsku i angielsku.** Sprawdź obciążenie tunera podczas oglądania telewizji, przejrzyj plan napraw i porównaj wynik przed zmianami i po nich. Autor Paweł Pawełek.
 
-[**Pobierz IPK 3.0.0**](https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.0.0_all.ipk) · [**Pobierz DEB 3.0.0**](https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.0.0_all.deb) · [Sumy SHA-256](SHA256SUMS.txt) · [Zmiany i testy](docs/ZMIANY-3.0.0-PL.md)
+[**Pobierz IPK 3.1.0**](https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.1.0_all.ipk) · [**Pobierz DEB 3.1.0**](https://raw.githubusercontent.com/OliOli2013/E2-Doctor-Plugin/main/releases/enigma2-plugin-extensions-e2doctor_3.1.0_all.deb) · [Sumy SHA-256](SHA256SUMS.txt) · [Zmiany i testy](docs/ZMIANY-3.1.0-PL.md)
 
-![Wykresy systemowe na podstawie przykładowych odczytów](docs/charts-system-3.0.0.png)
+![Wykresy systemowe na podstawie przykładowych odczytów](docs/charts-system-3.1.0.png)
+
+## Zmiany w 3.1.0
+
+Naprawiono awarię ekranu planu napraw na OpenATV 7.6 (Vu+ Duo 4K SE). Plan pokazuje błędy odczytu, blokuje niedostępne naprawy i nie wykonuje zmian przy niepewnym stanie timeshift.
 
 ## Uruchomienie
 
@@ -15,13 +19,13 @@ Pobierz jeden plik właściwy dla menedżera pakietów obrazu. Skopiuj go do `/t
 **OPKG / IPK** (typowe obrazy OpenATV i OpenPLi z Pythonem 3)
 
 ```sh
-opkg install /tmp/enigma2-plugin-extensions-e2doctor_3.0.0_all.ipk
+opkg install /tmp/enigma2-plugin-extensions-e2doctor_3.1.0_all.ipk
 ```
 
 **dpkg / DEB** (wyłącznie obrazy Enigma2 z Pythonem 3)
 
 ```sh
-dpkg -i /tmp/enigma2-plugin-extensions-e2doctor_3.0.0_all.deb
+dpkg -i /tmp/enigma2-plugin-extensions-e2doctor_3.1.0_all.deb
 ```
 
 Po udanej instalacji zrestartuj GUI z menu tunera. Wtyczkę znajdziesz w menu wtyczek i rozszerzeń. Ustawienia, historia i kopie w `/etc/enigma2/e2doctor` pozostają na miejscu. W razie brakujących zależności skorzystaj z feedu swojego obrazu.
@@ -52,7 +56,7 @@ Przełączaj widoki strzałkami w lewo i w prawo albo niebieskim klawiszem. Ziel
 
 Ekran przechowuje do 60 ostatnich próbek w RAM. Do pomiaru CPU i sieci potrzebne są co najmniej dwie próbki. Kreska oznacza brak pomiaru, np. dla DVB przy odtwarzaniu IPTV. Na obrazach bez obsługi Canvas widać wartości i paski. Dane przykładowe występują tylko w podglądach dokumentacji.
 
-![Ruch sieciowy i parametry DVB na danych przykładowych](docs/charts-network-3.0.0.png)
+![Ruch sieciowy i parametry DVB na danych przykładowych](docs/charts-network-3.1.0.png)
 
 ## Automatyczna naprawa
 
@@ -70,7 +74,7 @@ Ekran przechowuje do 60 ostatnich próbek w RAM. Do pomiaru CPU i sieci potrzebn
 
 Automatyczna naprawa nie rusza nagrań, EPG ani ustawień głowic. Sprawdza stan nagrywania przed startem i wstrzymuje się także przy wykrytym timeshifcie. Restart GUI, zmiany usług i wyłączanie wtyczek pozostają osobnymi czynnościami. Monitor w tle jedynie powiadamia.
 
-![Ekran główny E2 Doctor](docs/dashboard-preview-3.0.0.png)
+![Ekran główny E2 Doctor](docs/dashboard-preview-3.1.0.png)
 
 ## Diagnostyka i raporty
 

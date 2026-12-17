@@ -77,5 +77,5 @@ if __name__ == '__main__':
         screen.page = i
         screen.paint()
         screen['scope'].setText('Dane przykładowe     /     ' + screen['scope'].getText())
-        draw(screen).save(out / ('charts-%s-3.0.0.png' % name))
+        draw(screen).save(out / ('charts-%s-3.1.0.png' % name))
     screen.close()

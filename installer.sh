@@ -219,7 +219,7 @@ def download(url, path, limit=MAX_IPK):
     if not valid_url(url):
         raise ValueError('Invalid update URL')
     opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), SafeRedirect())
-    req = Request(url, headers={'User-Agent': 'E2Doctor/3.0.0', 'Cache-Control': 'no-cache'})
+    req = Request(url, headers={'User-Agent': 'E2Doctor/3.1.0', 'Cache-Control': 'no-cache'})
     with opener.open(req, timeout=15) as response, open(path, 'wb') as output:
         total = 0
         while True:

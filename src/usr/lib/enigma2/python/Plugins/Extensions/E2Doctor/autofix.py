@@ -77,7 +77,7 @@ def recording(session):
         if shift is not None and shift.isTimeshiftActive():
             return True
     except Exception:
-        pass
+        return None
     return False
 
 
@@ -128,7 +128,7 @@ class RepairPlan(p.Screen):
     def __init__(self, session, keys=KEYS):
         p.Screen.__init__(self, session)
         self.worker = Worker(self)
-        self.keys = keys
+        self.repair_keys = tuple(keys)  # Screen is a mapping; never replace keys().
         self.plan, self.errors, self.selected = {}, {}, set()
         self.started = self.applying = False
         for key in ('header_bg', 'accent', 'footer_bg'):
@@ -159,23 +159,24 @@ class RepairPlan(p.Screen):
         if self.worker.busy or self.applying:
             return
         self['status'].setText(L('Sprawdzam pliki…', 'Checking files…'))
-        keys = self.keys
+        keys = self.repair_keys
         self.worker.start(lambda: prepare(keys), self.ready)
 
     def ready(self, result, error):
         if error:
-            self.plan, self.selected = {}, set()
+            self.plan, self.errors, self.selected = {}, {}, set()
             self['list'].setList([])
             self['status'].setText(error)
             return
         self.plan, self.errors = result
-        self.selected = {key for key, items in self.plan.items() if items and key != 'logs'}
+        self.selected = {key for key, items in self.plan.items()
+                         if items and key != 'logs' and key not in self.errors}
         self.render()
 
     def render(self):
         index = self['list'].getSelectedIndex()
         rows = []
-        for key in self.keys:
+        for key in self.repair_keys:
             items = self.plan[key]
             if key in self.errors:
                 rows.append((p.STATUS_ERROR, caption(key), self.errors[key]))
@@ -191,20 +192,22 @@ class RepairPlan(p.Screen):
             self['list'].moveToIndex(index)
         text = L('OK zaznacza lub odznacza  •  Wybrano %d  •  Zielony zatwierdza plan',
                  'OK toggles items  •  Selected %d  •  Green reviews the plan') % len(self.selected)
-        if not any(self.plan.values()):
+        if self.errors:
+            text += L('  •  Błędy odczytu: %d', '  •  Read failures: %d') % len(self.errors)
+        elif not any(self.plan.values()):
             text = L('Brak automatycznych zmian. Pozostałe problemy sprawdź w Centrum naprawy.',
                      'No automatic changes. Check remaining issues in the Repair Centre.')
         self['status'].setText(text)
 
     def current(self):
         index = self['list'].getSelectedIndex()
-        if self.plan and not self.worker.busy and 0 <= index < len(self.keys):
-            return self.keys[index]
+        if self.plan and not self.worker.busy and 0 <= index < len(self.repair_keys):
+            return self.repair_keys[index]
         return None
 
     def toggle(self):
         key = self.current()
-        if key and self.plan[key]:
+        if key and key not in self.errors and self.plan[key]:
             self.selected.symmetric_difference_update([key])
             self.render()
 
@@ -222,7 +225,7 @@ class RepairPlan(p.Screen):
             self['status'].setText(L('Nie wybrano zmian. Zaznacz pozycję klawiszem OK.',
                                      'No changes selected. Press OK to select an item.'))
             return
-        items = [summary(key, self.plan[key]) for key in self.keys if key in self.selected]
+        items = [summary(key, self.plan[key]) for key in self.repair_keys if key in self.selected]
         text = L('Wykonać wybrane naprawy?', 'Run the selected repairs?') + '\n\n' + '\n\n'.join(items)
         self.session.openWithCallback(self.confirmed, p.MessageBox, text, p.MessageBox.TYPE_YESNO, default=False)
 
@@ -239,7 +242,9 @@ class RepairPlan(p.Screen):
         selected = {key: self.plan[key] for key in self.selected}
         self.applying = True
         self['status'].setText(L('Naprawiam i weryfikuję pliki…', 'Repairing and verifying files…'))
-        self.worker.start(lambda: execute(selected), self.finished)
+        if not self.worker.start(lambda: execute(selected), self.finished):
+            self.applying = False
+            self['status'].setText(L('Nie uruchomiono naprawy. Odśwież plan.', 'Repair did not start. Refresh the plan.'))
 
     def finished(self, result, error):
         self.applying = False
